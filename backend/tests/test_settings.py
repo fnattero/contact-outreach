@@ -240,6 +240,17 @@ def test_railway_database_and_redis_urls_are_parsed_and_validated(
     assert database["USER"] == "app"
 
 
+def test_database_connections_are_not_persistent_under_asgi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Persistent connections leak under Uvicorn until PostgreSQL rejects new clients.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("PGHOST", "postgres")
+
+    assert _database_from_url("postgresql://app:pass@postgres/app")["CONN_MAX_AGE"] == 0
+    assert _database_from_environment()["CONN_MAX_AGE"] == 0
+
+
 def test_invalid_runtime_database_and_redis_urls_are_rejected() -> None:
     with pytest.raises(ImproperlyConfigured, match="postgres"):
         _database_from_url("mysql://app:password@database.example/railway")
