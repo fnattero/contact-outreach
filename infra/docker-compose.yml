@@ -18,6 +18,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
+      # The root filesystem is read-only; Next.js writes its image and fetch cache here.
+      - /app/.next/cache:size=256m,uid=10001,gid=10001,mode=0700
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -144,6 +146,13 @@ services:
       start_period: 60s
     stop_grace_period: 100s
     restart: unless-stopped
+    # Celery and the readiness probe log constantly; keep about a week so an incident can still be
+    # traced after the fact.
+    logging:
+      driver: local
+      options:
+        max-size: 50m
+        max-file: "5"
 
   # Quality gates. Both sit behind the `test` profile so `make up` never starts them, and both are
   # run one-shot through `docker compose run` by the Makefile.
