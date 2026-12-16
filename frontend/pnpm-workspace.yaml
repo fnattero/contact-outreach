@@ -8,3 +8,6 @@ allowBuilds:
 overrides:
   # Next.js pulls in postcss, which depends on a source-map-js release with a known advisory.
   source-map-js: '>=1.2.2'
+  # Next.js (sharp, styled-jsx) pulls in semver releases with a known advisory.
+  'semver@>=6.0.0 <6.3.2': '^6.3.2'
+  'semver@>=7.0.0 <7.8.6': '^7.8.6'
