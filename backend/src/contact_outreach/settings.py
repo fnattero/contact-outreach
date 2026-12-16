@@ -25,6 +25,13 @@ def env_list(name: str, default: str = "") -> list[str]:
     return [part.strip() for part in os.getenv(name, default).split(",") if part.strip()]
 
 
+# Uvicorn serves the API through ASGI, where Django cannot close a persistent connection at the end
+# of a request: each one stays open in its worker thread until PostgreSQL runs out of slots ("too
+# many clients"). Django's documentation says to disable them under ASGI, so every request and task
+# opens and closes its own.
+DATABASE_CONN_MAX_AGE = 0
+
+
 def _database_from_url(database_url: str) -> dict[str, object]:
     """Translate a Railway/Django PostgreSQL URL into Django settings."""
     try:
@@ -49,7 +56,7 @@ def _database_from_url(database_url: str) -> dict[str, object]:
         "PASSWORD": unquote(parsed.password or ""),
         "HOST": parsed.hostname,
         "PORT": port or 5432,
-        "CONN_MAX_AGE": 60,
+        "CONN_MAX_AGE": DATABASE_CONN_MAX_AGE,
         "CONN_HEALTH_CHECKS": True,
     }
     options = {
@@ -89,7 +96,7 @@ def _database_from_environment() -> dict[str, object]:
         "PASSWORD": password,
         "HOST": host,
         "PORT": port,
-        "CONN_MAX_AGE": 60,
+        "CONN_MAX_AGE": DATABASE_CONN_MAX_AGE,
         "CONN_HEALTH_CHECKS": True,
     }
 
