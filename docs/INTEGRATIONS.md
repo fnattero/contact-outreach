@@ -90,6 +90,11 @@ anteriores la licencia sale del nombre del dataset. Sólo se aceptan Apache-2.0,
 CDLA-Permissive-2.0. Un lugar con una fuente de otra licencia (o un dataset desconocido sin licencia
 declarada) queda afuera y se cuenta en `places_with_unaccepted_license`; no aborta la provincia.
 
+Un lugar con un valor malformado o desmedido (texto demasiado largo, caracteres de control, listas
+de más de cien elementos) también queda afuera y se cuenta en `invalid_places_excluded`. Si son más
+de 50 y más del 1 % de lo leído, se trata como un cambio de formato y la carga aborta. Un cambio de
+forma (taxonomía, procedencia vacía, campos faltantes) aborta siempre.
+
 `OvertureRelease` separa identidad/metadatos de `OvertureCoveragePartition`. Cada provincia puede
 estar IMPORTING/READY/FAILED/SUPERSEDED independientemente. Activar una nueva partición no cambia
 otras; campañas sólo combinan READY del mismo release. Beat consulta metadata una vez por día. Un

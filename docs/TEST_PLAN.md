@@ -120,6 +120,8 @@ Coverage nunca sustituye negativos. En CI (`.github/workflows/ci.yml`) cada push
   rechazada, release viejo sin versión declarada; chequeo diario elige el más nuevo legible.
 - Licencias por fuente (esquema 2.x) aceptadas y lugares con licencia no aceptada excluidos y
   contados sin abortar la provincia.
+- Lugares malformados: uno aislado se excluye y se cuenta; muchos abortan la carga; una provincia
+  con más de cien partidos (Buenos Aires) se carga.
 - Fila de cargas: orden de llegada, una a la vez, sin duplicar provincia, falla registrada en
   palabras simples sin datos internos, lock ocupado, huérfanos recuperados y fila reanudada.
 - Backfill legacy CABA y preservación de cobertura inesperada histórica.
