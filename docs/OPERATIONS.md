@@ -75,7 +75,7 @@ sólo el dump no debe poder descifrar API keys, client secret ni refresh token.
 5. `verify_restore` rechaza migraciones pendientes, catálogos PDF ausentes/hash inválido, refresh
    tokens o credenciales de integración no descifrables, snapshots no `READY` usados por campañas
    activas, poco disco o live efectivo sin kill switch. Nunca imprime valores ni ciphertext.
-6. Revisar manualmente en **Datos de búsqueda** los hashes de cobertura, conteos, fuentes, licencias,
+6. Revisar manualmente en **Zonas con datos** los hashes de cobertura, conteos, fuentes, licencias,
    notices y atribución restaurados; después revisar Gmail y health y completar el checklist live.
 
 La restauración es destructiva sólo después de `--confirm`. Si falla después de detener el backend,
@@ -102,8 +102,9 @@ motor; no reencolar efectos Gmail hasta reconciliar estados `SENDING|RECONCILING
 
 - Consulta Overture local o LLM transitoria: queda `RETRY_WAIT` con deadline persistido y backoff
   acotado. Beat la recupera tras reinicio con el mismo snapshot, cursor e idempotency key.
-- Import Overture fallido: la partición nueva queda `FAILED`, la cobertura anterior sigue disponible y
-  sólo un nuevo POST explícito puede reintentar la sincronización.
+- Import Overture fallido: el pedido y la partición nueva quedan `FAILED` con el motivo visible en
+  **Zonas con datos**, la cobertura anterior sigue disponible y sólo un nuevo pedido explícito
+  (“Reintentar”) vuelve a cargar la provincia.
 - Fallo permanente de extracción: la campaña queda pausada o en error con una acción concreta;
   nunca autoriza una audiencia incompleta silenciosamente.
 - Web caída/rechazada: conserva procedencia y continúa únicamente con emails validados; nunca
@@ -136,11 +137,16 @@ reconciliaciones y sync desde PostgreSQL. Después de un reinicio del backend un
 
 ## 7. Sincronización y retención Overture
 
-Beat comprueba diariamente metadata del catálogo STAC oficial y persiste el resultado; no descarga
-lugares. El operador revisa provincias y espacio disponible, abre **Datos de búsqueda** y solicita
-la actualización de cada cobertura necesaria. El servidor vuelve a validar el release y la
-provincia. La tarea corre únicamente en `maintenance` con concurrencia uno y no acepta URL,
-credencial ni bucket enviado por el navegador.
+Beat comprueba diariamente metadata del catálogo STAC oficial y persiste el resultado, incluido el
+release más nuevo que la app puede leer; no descarga lugares. Después de desplegar una versión que
+cambia esa regla, conviene correr el chequeo a mano en vez de esperar al día siguiente:
+`python src/manage.py shell -c "from apps.overture.tasks import discover_releases_task as t; t.delay()"`.
+
+El operador revisa espacio disponible, abre **Avanzado → Zonas con datos** y pide cargar una
+provincia o todas las que faltan. Los pedidos se cargan de a una, en orden, en `maintenance` con
+concurrencia uno; no aceptan URL, credencial ni bucket enviado por el navegador. Si el worker se
+reinicia a mitad de una carga, a los pocos minutos esa provincia aparece como fallida con el motivo
+y se puede reintentar.
 
 Durante el import, revisar release, provincia, progreso por lotes, cantidad transmitida/aceptada,
 errores de validación y límite de 500.000 lugares. `FAILED` nunca reemplaza una partición READY.

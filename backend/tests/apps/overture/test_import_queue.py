@@ -170,3 +170,35 @@ def test_failed_loads_are_explained_without_internals(error: BaseException, expe
     assert expected in message
     assert "abc123" not in message
     assert len(message) <= 500
+
+
+def test_the_queue_task_hands_the_next_province_to_a_fresh_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.overture import tasks
+
+    follow_ups: list[str] = []
+    monkeypatch.setattr(tasks.run_import_queue_task, "delay", lambda: follow_ups.append("next"))
+    monkeypatch.setattr(
+        tasks, "run_next_import", lambda: SimpleNamespace(province_code="06", status="SUCCEEDED")
+    )
+    assert tasks.run_import_queue_task.run() == "06:SUCCEEDED"
+    assert follow_ups == ["next"]
+
+    monkeypatch.setattr(tasks, "run_next_import", lambda: None)
+    assert tasks.run_import_queue_task.run() == "IDLE"
+    assert follow_ups == ["next"]
+
+
+@pytest.mark.parametrize("stalled", [True, False])
+def test_recovery_task_restarts_only_a_stalled_line(
+    monkeypatch: pytest.MonkeyPatch, stalled: bool
+) -> None:
+    from apps.overture import tasks
+
+    restarted: list[str] = []
+    monkeypatch.setattr(tasks.run_import_queue_task, "delay", lambda: restarted.append("run"))
+    monkeypatch.setattr(tasks, "recover_import_queue", lambda: stalled)
+
+    assert tasks.recover_import_queue_task.run() is stalled
+    assert restarted == (["run"] if stalled else [])

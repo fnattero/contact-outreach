@@ -124,8 +124,15 @@ El importador oficial ejecuta una lectura acotada al bbox de una provincia y lue
 exactamente por polígonos de distrito. Nunca realiza una lectura gigante para provincias lejanas.
 El snapshot activo actual se migra como cobertura CABA; cualquier cobertura legacy inesperada se
 preserva como histórica. Si falta cobertura READY, la campaña falla antes de descubrir con una
-explicación accionable, por ejemplo: “Faltan los datos de Mendoza. Actualizalos desde Datos de
-búsqueda.”
+explicación accionable, por ejemplo: “Faltan los datos de Mendoza. Cargalos desde Avanzado → Zonas
+con datos.”
+
+En **Zonas con datos** el operador pide cargar una provincia o, con un solo botón, todas las que no
+tienen datos o cuya carga falló. Cada pedido queda registrado (`OvertureImportRequest`) y las
+provincias se cargan de a una en orden de llegada; la pantalla muestra el puesto en la fila, el
+avance y, si una carga falla, el motivo en palabras simples, sin borrar los datos que ya había. Un
+release nuevo no requiere cambiar código: se acepta si declara una versión de esquema cuyo número
+mayor el importador sabe leer, y la lectura sigue validando el esquema Arrow y cada fila.
 
 ### FR-05 Descubrimiento y elegibilidad de audiencia
 
