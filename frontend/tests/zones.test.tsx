@@ -81,6 +81,7 @@ describe("zones page", () => {
 
     expect(await screen.findByText("Provincias (1 de 3 con datos)")).toBeInTheDocument();
     expect(screen.getByText("Con datos")).toBeInTheDocument();
+    expect(screen.getByText("1.200")).toBeInTheDocument();
     expect(screen.getByText("Sin datos")).toBeInTheDocument();
     expect(screen.getByText("Falló la carga")).toBeInTheDocument();
     expect(screen.getByText("No se pudo descargar.")).toBeInTheDocument();

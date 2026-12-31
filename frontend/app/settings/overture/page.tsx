@@ -20,6 +20,7 @@ import {
 import { hasWorkInProgress, PROVINCE_STATES, provinceAction, provinceDetail, provincesToLoad } from "./province-helpers";
 
 const dateFormatter = new Intl.DateTimeFormat("es-AR", { dateStyle: "medium", timeZone: "America/Argentina/Buenos_Aires" });
+const numberFormatter = new Intl.NumberFormat("es-AR");
 const POLL_MS = 15_000;
 
 export default function OvertureSettingsPage() {
@@ -132,7 +133,7 @@ export default function OvertureSettingsPage() {
                 title: "Negocios",
                 dataIndex: "place_count",
                 align: "right",
-                render: (count: number, row) => (row.state === "READY" ? <span className="data-text">{count}</span> : "—"),
+                render: (count: number, row) => (row.state === "READY" ? <span className="data-text">{numberFormatter.format(count)}</span> : "—"),
               },
               {
                 title: "Actualizado",
