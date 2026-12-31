@@ -66,6 +66,10 @@ export type DashboardCampaign = {
     review_ready: number;
     queued: number;
     errors: number;
+    /** Businesses waiting for the AI provider's quota before the audience filter. */
+    screening_waiting?: number;
+    /** When the first waiting business enters the campaign unreviewed if it is still waiting. */
+    screening_wait_deadline?: string | null;
   };
 };
 
@@ -109,6 +113,8 @@ export type InboundMessage = {
   is_read: boolean;
   gmail_thread_id: string;
   campaign_id: string | null;
+  /** Set while the reply waits for the AI provider: when it goes to a person if still waiting. */
+  ai_wait_deadline: string | null;
   body_preview: string;
 };
 
@@ -437,6 +443,9 @@ export type RelevanceFilter = {
   default_criteria: string;
   criteria_limit: number;
   revision: number;
+  wait_hours: number;
+  wait_hours_min: number;
+  wait_hours_max: number;
 };
 
 export type AutomationConfiguration = {
@@ -1062,15 +1071,25 @@ export function getRelevanceFilter(): Promise<RelevanceFilter> {
 export function updateRelevanceFilter(
   mode: RelevanceFilterMode,
   criteria: string,
+  waitHours?: number,
 ): Promise<RelevanceFilter> {
   return request<RelevanceFilter>("/api/v1/relevance-filter/", {
     method: "PATCH",
-    body: JSON.stringify({ mode, criteria }),
+    body: JSON.stringify(
+      waitHours === undefined ? { mode, criteria } : { mode, criteria, wait_hours: waitHours },
+    ),
   });
 }
 
-export function getAutomaticReplyPrompt(): Promise<{ automatic_reply_prompt: string }> {
-  return request<{ automatic_reply_prompt: string }>("/api/v1/automation/writing-instructions/");
+export type WritingInstructions = {
+  automatic_reply_prompt: string;
+  reply_wait_hours: number;
+  wait_hours_min: number;
+  wait_hours_max: number;
+};
+
+export function getAutomaticReplyPrompt(): Promise<WritingInstructions> {
+  return request<WritingInstructions>("/api/v1/automation/writing-instructions/");
 }
 
 export type ErasureResult = { organization_id: string; erased_at: string; already_erased: boolean };
@@ -1097,10 +1116,17 @@ export function restoreProspect(id: string): Promise<Prospect> {
   });
 }
 
-export function updateAutomaticReplyPrompt(prompt: string): Promise<{ automatic_reply_prompt: string }> {
-  return request<{ automatic_reply_prompt: string }>("/api/v1/automation/writing-instructions/", {
+export function updateAutomaticReplyPrompt(
+  prompt: string,
+  replyWaitHours?: number,
+): Promise<WritingInstructions> {
+  return request<WritingInstructions>("/api/v1/automation/writing-instructions/", {
     method: "PATCH",
-    body: JSON.stringify({ automatic_reply_prompt: prompt }),
+    body: JSON.stringify(
+      replyWaitHours === undefined
+        ? { automatic_reply_prompt: prompt }
+        : { automatic_reply_prompt: prompt, reply_wait_hours: replyWaitHours },
+    ),
   });
 }
 

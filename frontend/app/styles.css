@@ -1724,6 +1724,12 @@ div.campaign-choice-group > label {
   color: var(--warning);
 }
 
+.conversation-notice {
+  margin: 0;
+  padding: 16px 24px 0;
+  color: var(--ink-secondary);
+}
+
 .responses-inbox__conversation {
   min-width: 0;
   background: var(--canvas);

@@ -1,6 +1,6 @@
 "use client";
 
-import { Alert, Button, Flex, Form, Input, Modal, Radio } from "antd";
+import { Alert, Button, Flex, Form, Input, Modal, Radio, Select } from "antd";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AuthError, useAuth } from "@/components/auth-provider";
@@ -20,12 +20,13 @@ import {
   type RelevanceFilter,
   type RelevanceFilterMode,
 } from "@/lib/api";
+import { waitHoursLabel, waitHoursOptions } from "@/lib/ai-wait";
 import { MODE_OPTIONS } from "./relevance-helpers";
 
 type Feedback =
   | { state: "idle" | "saving"; message?: string }
   | { state: "saved" | "error"; message: string };
-type FormValues = { mode: RelevanceFilterMode; criteria: string };
+type FormValues = { mode: RelevanceFilterMode; criteria: string; waitHours: number };
 
 const EXAMPLE =
   "Nos sirven los talleres que reparan o rebobinan motores eléctricos. No nos sirven las casas que sólo venden motores nuevos sin taller. Si no podés confirmar que tienen taller propio, marcalo como dudoso.";
@@ -59,7 +60,7 @@ export default function RelevanceSettingsPage() {
     void getRelevanceFilter()
       .then((next) => {
         setFilter(next);
-        form.setFieldsValue({ mode: next.mode, criteria: next.criteria });
+        form.setFieldsValue({ mode: next.mode, criteria: next.criteria, waitHours: next.wait_hours });
         setLength(next.criteria.length);
       })
       .catch(setError);
@@ -74,9 +75,9 @@ export default function RelevanceSettingsPage() {
     setFeedback({ state: "saving", message: "Guardando cambios…" });
     setError(null);
     try {
-      const saved = await updateRelevanceFilter(values.mode, values.criteria);
+      const saved = await updateRelevanceFilter(values.mode, values.criteria, values.waitHours);
       setFilter(saved);
-      form.setFieldsValue({ mode: saved.mode, criteria: saved.criteria });
+      form.setFieldsValue({ mode: saved.mode, criteria: saved.criteria, waitHours: saved.wait_hours });
       setDirty(false);
       setFeedback({ state: "saved", message: "Filtro guardado." });
     } catch (problem) {
@@ -109,7 +110,7 @@ export default function RelevanceSettingsPage() {
 
   function discardChanges() {
     if (filter) {
-      form.setFieldsValue({ mode: filter.mode, criteria: filter.criteria });
+      form.setFieldsValue({ mode: filter.mode, criteria: filter.criteria, waitHours: filter.wait_hours });
       setLength(filter.criteria.length);
     }
     setDirty(false);
@@ -176,6 +177,23 @@ export default function RelevanceSettingsPage() {
             <p className="muted">
               Si el proveedor de IA falla, el negocio se conserva. El filtro nunca descarta por un error técnico.
             </p>
+          </FormSection>
+          <FormSection
+            title="Si la IA se queda sin cupo"
+            description="Qué pasa con los negocios encontrados cuando el proveedor de IA llegó a su límite de uso o no responde."
+          >
+            <p className="muted">
+              Los negocios esperan su turno y se revisan solos apenas el proveedor tiene cupo, primero los más viejos. La
+              campaña sigue buscando mientras tanto y no pasa a aprobación hasta revisarlos.
+            </p>
+            <Form.Item
+              name="waitHours"
+              label="Si siguen sin revisar, entran a la campaña sin filtrar después de"
+              extra={`Se cuenta desde que el primer negocio empezó a esperar. Después de ese tiempo entran igual y los podés descartar vos antes de aprobar la campaña. Ahora: ${waitHoursLabel(filter.wait_hours)}.`}
+              rules={[{ required: true, message: "Elegí cuánto pueden esperar." }]}
+            >
+              <Select options={waitHoursOptions(filter.wait_hours_min, filter.wait_hours_max, filter.wait_hours)} style={{ maxWidth: 240 }} />
+            </Form.Item>
           </FormSection>
           <FormSection
             defaultOpen

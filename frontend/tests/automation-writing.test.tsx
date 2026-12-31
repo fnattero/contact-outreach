@@ -17,7 +17,12 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ...actual,
-    getAutomaticReplyPrompt: vi.fn().mockResolvedValue({ automatic_reply_prompt: "Tono cordial." }),
+    getAutomaticReplyPrompt: vi.fn().mockResolvedValue({
+      automatic_reply_prompt: "Tono cordial.",
+      reply_wait_hours: 6,
+      wait_hours_min: 1,
+      wait_hours_max: 72,
+    }),
     updateAutomaticReplyPrompt: vi.fn(),
   };
 });
@@ -31,5 +36,14 @@ describe("how the replies are written", () => {
     expect(screen.getByText(/solo cambia cómo suena una respuesta, nunca cuándo se contesta/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "perfil comercial" })).toHaveAttribute("href", "/settings/profile");
     expect(screen.getByDisplayValue("Tono cordial.")).toBeInTheDocument();
+  });
+
+  it("explains that a reply waits for the AI quota and lets the operator choose how long", async () => {
+    render(createElement(App, null, createElement(WritingPage)));
+
+    expect(await screen.findByText("Si la IA se queda sin cupo")).toBeInTheDocument();
+    expect(screen.getByText(/queda esperando su turno/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/pasa a una persona después de/)).toBeInTheDocument();
+    expect(screen.getByText(/Ahora: 6 horas\./)).toBeInTheDocument();
   });
 });

@@ -307,6 +307,7 @@ describe("mail log and inbox", () => {
     is_read: false,
     gmail_thread_id: "t",
     campaign_id: null,
+    ai_wait_deadline: null,
     body_preview: HOSTILE,
   };
   const summary = { safety: { send_mode: "live", send_kill_switch: false } };
@@ -354,6 +355,18 @@ describe("mail log and inbox", () => {
     fireEvent.change(await screen.findByLabelText("Texto de la respuesta"), { target: { value: "Hola" } });
 
     expect(screen.getByRole("button", { name: "Revisar y autorizar" })).toBeDisabled();
+  });
+
+  it("marks a reply waiting for the AI and says when it goes to a person", async () => {
+    const waiting = { ...inbound, sender: "Ana", ai_wait_deadline: "2026-10-01T19:30:00Z" };
+    vi.mocked(getInboundMessages).mockResolvedValue(page([waiting]) as never);
+    vi.mocked(getInboundThread).mockResolvedValue({ inbound: { ...waiting, body_text: "x" }, timeline: [] } as never);
+    inApp(ResponsesPage);
+
+    expect(await screen.findByText(/pasa a Necesita atención/)).toBeInTheDocument();
+    // 19:30 UTC is 16:30 in Buenos Aires.
+    expect(screen.getByText(/16:30/)).toBeInTheDocument();
+    expect(screen.getAllByText("Esperando a la IA").length).toBe(2);
   });
 
   it("explains an inbox that failed to load or is empty", async () => {

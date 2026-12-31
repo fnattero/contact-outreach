@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { ConfirmDangerModal, ErrorState, LoadingState, PageHeader, StatusBadge, type SemanticLevel } from "@/components/design-system";
 import { can, getCampaign, problemMessage, runCampaignAction, type CampaignAction, type CampaignDetail, type Problem } from "@/lib/api";
+import { formatWaitDeadline } from "@/lib/ai-wait";
 
 const stages = [
   { state: "DRAFT", label: "Borrador" },
@@ -130,6 +131,7 @@ export default function CampaignDetailPage() {
           <Descriptions.Item label="Negocios a buscar">{campaign.categories?.map((category) => category.name).join(", ") || "—"}</Descriptions.Item>
           <Descriptions.Item label="Zonas">{campaign.zones?.map((zone) => zone.name).join(", ") || campaign.location_text || "—"}</Descriptions.Item>
         </Descriptions> : <p className="campaign-blocker">El detalle de audiencia está reservado para administración.</p>}
+        {isAdmin && campaign.metrics?.screening_waiting ? <p className="campaign-blocker">{campaign.metrics.screening_waiting === 1 ? "1 negocio espera" : `${campaign.metrics.screening_waiting} negocios esperan`} que la IA tenga cupo para revisarlos con tu filtro de audiencia. La campaña sigue buscando mientras tanto y se revisan solos, primero los más viejos.{campaign.metrics.screening_wait_deadline ? ` Si a las ${formatWaitDeadline(campaign.metrics.screening_wait_deadline)} siguen sin revisar, entran a la campaña igual y los descartás vos si no te sirven.` : ""}</p> : null}
       </DetailSection>
 
       <DetailSection title="Contenido" marker="Se fija al aprobar">
