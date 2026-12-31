@@ -482,6 +482,9 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_RESULT_EXPIRES = 3600
 CELERY_TASK_SOFT_TIME_LIMIT = 30
 CELERY_TASK_TIME_LIMIT = 45
+# A task without a route goes to this queue. It must be one the general worker consumes
+# (`backend/supervisord.conf`): Celery's own default, "celery", is not.
+CELERY_TASK_DEFAULT_QUEUE = "default"
 CELERY_TASK_ROUTES = {
     "overture.*": {"queue": "maintenance"},
 }
