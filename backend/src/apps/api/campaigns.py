@@ -45,6 +45,7 @@ from apps.dashboard.queries import prospect_queryset
 from apps.mailbox.tasks import deliver_message_task
 from apps.prospects.models import Prospect, ProspectRelevanceVerdict
 from apps.prospects.pipeline import reserve_prospect_pipeline
+from apps.prospects.screening import waiting_screening_summary
 from apps.prospects.services import restore_prospect_relevance
 from apps.prospects.tasks import process_prospect_pipeline
 
@@ -231,6 +232,7 @@ def _campaign_data(campaign: Campaign, *, include_admin: bool) -> dict[str, obje
     if not include_admin:
         return data
 
+    screening_waiting, screening_wait_deadline = waiting_screening_summary(campaign)
     data.update(
         {
             "location_text": campaign.location_text,
@@ -294,6 +296,11 @@ def _campaign_data(campaign: Campaign, *, include_admin: bool) -> dict[str, obje
                     )
                 ).count(),
                 "errors": first_messages.filter(state=OutboundMessage.State.SEND_FAILED).count(),
+                # Businesses waiting for the AI provider's quota before the audience filter.
+                "screening_waiting": screening_waiting,
+                "screening_wait_deadline": (
+                    screening_wait_deadline.isoformat() if screening_wait_deadline else None
+                ),
             },
             "audience_hash": campaign.audience_hash or None,
             "content_hash": campaign.content_hash or None,

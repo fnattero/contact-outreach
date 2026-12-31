@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -9,11 +11,13 @@ from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
-from apps.audit.models import AuditEvent
+from apps.audit.models import AuditEvent, BackgroundJob
 from apps.campaigns.models import Campaign, SearchQuery, SearchRun
 from apps.catalogs.services import create_catalog
 from apps.compliance.models import SuppressionEntry
+from apps.configuration.services import save_relevance_filter
 from apps.contacts.services import ensure_prospect_enrollment
 from apps.integrations.contracts import (
     AuthenticationError,
@@ -26,6 +30,7 @@ from apps.integrations.contracts import (
     WebsiteResult,
 )
 from apps.integrations.llm import MockLLMProvider
+from apps.integrations.quota import note_quota_ok, quota_blocked_until
 from apps.prospects.enrichment import enrich_prospect
 from apps.prospects.exceptions import ProspectPipelineInactive
 from apps.prospects.models import (
@@ -34,9 +39,15 @@ from apps.prospects.models import (
     ProspectEmail,
     ProspectRelevanceVerdict,
 )
-from apps.prospects.screening import screen_prospect_relevance, veto_for
+from apps.prospects.screening import (
+    WAIT_EXPIRED_ERROR,
+    screen_prospect_relevance,
+    screening_gate,
+    veto_for,
+    waiting_screening_summary,
+)
 from apps.prospects.services import restore_prospect_relevance, skip_irrelevant_prospect
-from apps.prospects.tasks import process_prospect_pipeline
+from apps.prospects.tasks import drain_screening_queue, process_prospect_pipeline
 
 CRITERIA = "Nos sirven los talleres de motores. Si no podés confirmarlo, marcalo como dudoso."
 
@@ -88,8 +99,11 @@ def _prospect(
     name: str = "Bobinados Pérez",
     email: str = "ventas@bobinados.example",
 ) -> Prospect:
+    # The name goes into a PDF comment so each campaign of a test gets its own catalog.
     upload = SimpleUploadedFile(
-        "catalogo.pdf", b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF", content_type="application/pdf"
+        "catalogo.pdf",
+        b"%PDF-1.4\n%" + name.encode() + b"\n1 0 obj\n<<>>\nendobj\n%%EOF",
+        content_type="application/pdf",
     )
     snapshot: dict[str, Any] = {} if mode is None else {"prospect_screening": _screening(mode)}
     campaign = Campaign.objects.create(
@@ -293,8 +307,6 @@ def test_a_restored_business_is_never_screened_again(
 @pytest.mark.parametrize(
     "failure",
     [
-        RetryableProviderError("sin servicio"),
-        RateLimitError("límite", retry_after=3),
         AuthenticationError("clave inválida"),
         ValidationProviderError("esquema inválido"),
     ],
@@ -651,3 +663,156 @@ def test_retrying_a_removed_prospect_keeps_its_stored_reason(
     assert provider.screening_call_count == 1
     row = ProspectRelevanceVerdict.objects.get(prospect=prospect)
     assert (row.status, row.reason) == ("VALID", "Es una tienda.")
+
+
+# --- Waiting for the AI provider's quota -----------------------------------------------------
+
+
+def _gate_for(prospect: Prospect) -> str:
+    gate = screening_gate(Campaign.objects.get(pk=prospect.campaign_id))
+    assert gate is not None
+    return gate
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "failure", [RateLimitError("límite", retry_after=30), RetryableProviderError("sin servicio")]
+)
+def test_without_quota_a_business_waits_in_line_instead_of_entering_unreviewed(
+    owner: User, private_catalog_dir: Path, failure: Exception
+) -> None:
+    del private_catalog_dir
+    prospect = _prospect(owner, mode="STRICT")
+    provider = MockLLMProvider(screening_outputs=[failure])
+
+    outcome = screen_prospect_relevance(prospect.pk, provider=provider)
+
+    assert (outcome.waiting, outcome.failed, outcome.vetoed) == (True, False, False)
+    assert outcome.retry_at is not None and outcome.retry_at > timezone.now()
+    row = ProspectRelevanceVerdict.objects.get(prospect=prospect)
+    assert (row.status, row.attempts, row.vetoed, row.verdict) == ("WAITING", 1, False, "")
+    assert quota_blocked_until(_gate_for(prospect)) is not None
+
+    # While the provider asks to wait, nobody calls it again.
+    again = screen_prospect_relevance(prospect.pk, provider=provider)
+    assert again.waiting is True
+    assert provider.screening_call_count == 1
+    # The campaign page shows how many wait and when they enter unreviewed.
+    campaign = Campaign.objects.get(pk=prospect.campaign_id)
+    assert waiting_screening_summary(campaign) == (1, row.created_at + timedelta(hours=24))
+
+
+@pytest.mark.django_db
+def test_a_waiting_business_keeps_the_campaign_searching(
+    owner: User, private_catalog_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del private_catalog_dir
+    prospect = _prospect(owner, mode="LENIENT")
+    # Every query finished: only the waiting business keeps the campaign from approval.
+    Campaign.objects.filter(pk=prospect.campaign_id).update(
+        discovery_state=Campaign.DiscoveryState.EXHAUSTED_QUERIES
+    )
+    _use_provider(monkeypatch, MockLLMProvider(screening_outputs=[RateLimitError("límite")]))
+
+    state = process_prospect_pipeline(str(prospect.pk))
+
+    assert state == Prospect.PipelineState.ENRICHED
+    job = BackgroundJob.objects.get(
+        task_name="prospects.process_pipeline", entity_id=str(prospect.pk)
+    )
+    assert job.state == BackgroundJob.State.RETRY_WAIT
+    assert job.next_retry_at is not None
+    assert Campaign.objects.get(pk=prospect.campaign_id).state == Campaign.State.DISCOVERING
+
+
+@pytest.mark.django_db
+def test_the_drain_reviews_waiting_businesses_oldest_first_once_quota_returns(
+    owner: User, private_catalog_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del private_catalog_dir
+    first = _prospect(owner, mode="LENIENT", name="Primero")
+    second = _prospect(owner, mode="LENIENT", name="Segundo", email="ventas@segundo.example")
+    refusing = MockLLMProvider(screening_outputs=[RateLimitError("límite")])
+    _use_provider(monkeypatch, refusing)
+    assert process_prospect_pipeline(str(first.pk)) == Prospect.PipelineState.ENRICHED
+    # The second business arrives while the first one waits: it gets in line without a call.
+    assert process_prospect_pipeline(str(second.pk)) == Prospect.PipelineState.ENRICHED
+    assert refusing.screening_call_count == 1
+
+    note_quota_ok(_gate_for(first))
+    answering = MockLLMProvider()
+    _use_provider(monkeypatch, answering)
+    settled = drain_screening_queue(stop_at=time.monotonic() + 60)
+
+    assert settled == 2
+    assert [request.correlation_id for request in answering.screening_requests] == [
+        str(first.pk),
+        str(second.pk),
+    ]
+    assert not ProspectRelevanceVerdict.objects.filter(status="WAITING").exists()
+    for business in (first, second):
+        business.refresh_from_db()
+        assert business.pipeline_state == Prospect.PipelineState.QUEUED
+
+
+@pytest.mark.django_db
+def test_the_drain_skips_a_model_that_still_asks_to_wait(
+    owner: User, private_catalog_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del private_catalog_dir
+    prospect = _prospect(owner, mode="LENIENT")
+    refusing = MockLLMProvider(screening_outputs=[RateLimitError("límite", retry_after=600)])
+    _use_provider(monkeypatch, refusing)
+    process_prospect_pipeline(str(prospect.pk))
+
+    assert drain_screening_queue(stop_at=time.monotonic() + 60) == 0
+    assert refusing.screening_call_count == 1
+    assert ProspectRelevanceVerdict.objects.get(prospect=prospect).status == "WAITING"
+
+
+@pytest.mark.django_db
+def test_a_business_that_waited_past_the_limit_enters_unreviewed_without_a_call(
+    owner: User, private_catalog_dir: Path
+) -> None:
+    del private_catalog_dir
+    prospect = _prospect(owner, mode="STRICT")
+    provider = MockLLMProvider(screening_outputs=[RateLimitError("límite", retry_after=600)])
+    assert screen_prospect_relevance(prospect.pk, provider=provider).waiting is True
+    ProspectRelevanceVerdict.objects.filter(prospect=prospect).update(
+        created_at=timezone.now() - timedelta(hours=25)
+    )
+
+    outcome = screen_prospect_relevance(prospect.pk, provider=provider)
+
+    assert (outcome.waiting, outcome.failed, outcome.vetoed) == (False, True, False)
+    assert provider.screening_call_count == 1
+    row = ProspectRelevanceVerdict.objects.get(prospect=prospect)
+    assert (row.status, row.error, row.vetoed) == ("ERROR", WAIT_EXPIRED_ERROR, False)
+
+
+@pytest.mark.django_db
+def test_the_operator_sets_how_long_a_business_may_wait(
+    owner: User, private_catalog_dir: Path
+) -> None:
+    del private_catalog_dir
+    save_relevance_filter(owner=owner, mode="STRICT", criteria=CRITERIA, wait_hours=48)
+    prospect = _prospect(owner, mode="STRICT")
+    provider = MockLLMProvider(screening_outputs=[RateLimitError("límite", retry_after=600)])
+    screen_prospect_relevance(prospect.pk, provider=provider)
+    ProspectRelevanceVerdict.objects.filter(prospect=prospect).update(
+        created_at=timezone.now() - timedelta(hours=25)
+    )
+
+    assert screen_prospect_relevance(prospect.pk, provider=provider).waiting is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("hours", [0, 73, True])
+def test_the_filter_wait_is_bounded(owner: User, hours: object) -> None:
+    with pytest.raises(ValidationError):
+        save_relevance_filter(
+            owner=owner,
+            mode="LENIENT",
+            criteria=CRITERIA,
+            wait_hours=hours,  # type: ignore[arg-type]
+        )

@@ -18,6 +18,7 @@ from django.utils import timezone
 from apps.accounts.models import Workspace
 from apps.accounts.permissions import Capability, require_user_capability
 from apps.audit.services import record_event
+from apps.automation.ai_queue import any_reply_waiting
 from apps.automation.context import (
     MandatoryContextOverflow,
     build_bounded_scheduled_contact_context,
@@ -31,16 +32,24 @@ from apps.automation.models import (
     ReplyAutomationConfiguration,
     ScheduledContactAttempt,
 )
-from apps.automation.services import open_human_task
+from apps.automation.services import AI_UNAVAILABLE_REASON, open_human_task
 from apps.campaigns.models import Campaign, OutboundMessage
 from apps.compliance.models import SuppressionEntry
 from apps.configuration.integrations import runtime_integration_configuration
 from apps.configuration.models import BusinessProfile, IntegrationConfiguration
 from apps.configuration.send_mode import live_sending_allowed
+from apps.configuration.services import runtime_prompt_configuration
 from apps.contacts.models import CommunicationRestriction, Contact, Conversation, EmailAddress
 from apps.integrations.contracts import LLMProvider, ProviderError, ScheduledContactDraftRequest
 from apps.integrations.factory import get_llm_provider
 from apps.integrations.gmail import GMAIL_SCOPES
+from apps.integrations.quota import (
+    connection_key,
+    is_quota_wait,
+    note_quota_ok,
+    note_quota_wait,
+    quota_blocked_until,
+)
 from apps.mailbox.models import GmailConnection
 
 
@@ -788,6 +797,31 @@ def _reserve_scheduled_automatic_capacity(
     return True
 
 
+def _scheduled_quota_timeout(
+    attempt: ScheduledContactAttempt, *, wait_hours: int
+) -> ScheduledContactAttempt:
+    with transaction.atomic():
+        locked = (
+            ScheduledContactAttempt.objects.select_for_update()
+            .select_related("plan__contact__workspace", "plan__topic")
+            .get(pk=attempt.pk)
+        )
+        summary = (
+            "La IA estuvo sin cupo y no pudo preparar este mensaje dentro de las "
+            f"{wait_hours} horas de espera configuradas. Preparalo vos."
+        )
+        opened = _open_scheduled_task(locked, reason=AI_UNAVAILABLE_REASON, summary=summary)
+        return _mark_attempt(
+            locked,
+            state=(
+                ScheduledContactAttempt.State.HUMAN_REQUIRED
+                if opened
+                else ScheduledContactAttempt.State.INELIGIBLE
+            ),
+            reason=summary,
+        )
+
+
 def process_scheduled_contact_attempt(
     attempt_id: uuid.UUID | str,
     *,
@@ -861,6 +895,18 @@ def process_scheduled_contact_attempt(
                 )
 
     provider_name, model_name, base_url, owner_id = _provider_configuration(plan.contact.workspace)
+    # Replies go first: while the provider asks to wait, or a reply is waiting in line, the
+    # attempt stays due and the dispatcher offers it again next minute, until it waited past
+    # the reply limit and goes to a person.
+    gate = connection_key(provider_name, base_url, model_name)
+    wait_hours = runtime_prompt_configuration(owner_id).reply_wait_hours
+    wait_deadline = attempt.created_at + timedelta(hours=wait_hours)
+    now = timezone.now()
+    if quota_blocked_until(gate, now=now) is not None or any_reply_waiting():
+        if now < wait_deadline:
+            return attempt
+        return _scheduled_quota_timeout(attempt, wait_hours=wait_hours)
+    quota_error: ProviderError | None = None
     try:
         goal = follow_up_topic_goal(plan.topic)
         refresh_contact_memory(plan.contact_id)
@@ -879,7 +925,12 @@ def process_scheduled_contact_attempt(
             correlation_id=secrets.token_hex(16),
             idempotency_key=f"{attempt.idempotency_key}:llm",
         )
-        result = selected_provider.draft_scheduled_contact(request)
+        try:
+            result = selected_provider.draft_scheduled_contact(request)
+        except ProviderError as exc:
+            if not is_quota_wait(exc):
+                raise
+            quota_error = exc
     except (MandatoryContextOverflow, ProviderError, ValueError, ValidationError):
         with transaction.atomic():
             locked = (
@@ -902,6 +953,13 @@ def process_scheduled_contact_attempt(
                 ),
                 reason=summary,
             )
+
+    if quota_error is not None:
+        note_quota_wait(gate, quota_error)
+        if timezone.now() < wait_deadline:
+            return attempt
+        return _scheduled_quota_timeout(attempt, wait_hours=wait_hours)
+    note_quota_ok(gate)
 
     with transaction.atomic():
         locked = (

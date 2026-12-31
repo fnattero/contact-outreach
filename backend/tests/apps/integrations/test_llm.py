@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from email.message import Message
 from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 
@@ -11,6 +13,7 @@ from apps.integrations.contracts import (
     EmailCandidateRef,
     FactRevisionRef,
     JSONResponse,
+    RateLimitError,
     ReplyClassificationRequest,
     ReplyContextBlock,
     ReplyDecisionRequest,
@@ -437,3 +440,58 @@ def test_default_json_transport_parses_bounded_object(monkeypatch: pytest.Monkey
     )
 
     assert result == JSONResponse(status_code=200, payload={"ok": True})
+
+
+class RefusingOpener:
+    def __init__(self, status: int, headers: dict[str, str]) -> None:
+        self.status = status
+        self.headers = headers
+
+    def open(self, request: object, timeout: float) -> FakeURLResponse:
+        del timeout
+        raise HTTPError(
+            "https://llm.test/v1/chat/completions",
+            self.status,
+            "refused",
+            _headers_message(self.headers),
+            None,
+        )
+
+
+def _headers_message(headers: dict[str, str]) -> Message:
+    message = Message()
+    for name, value in headers.items():
+        message[name] = value
+    return message
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"Retry-After": "12"}, 12.0),
+        ({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+        ({}, None),
+    ],
+)
+def test_a_rate_limit_carries_how_long_the_provider_asked_to_wait(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], expected: float | None
+) -> None:
+    monkeypatch.setattr(
+        "apps.integrations.llm.build_opener", lambda *args: RefusingOpener(429, headers)
+    )
+
+    with pytest.raises(RateLimitError) as raised:
+        UrllibJSONTransport().post_json(
+            url="https://llm.test/v1/chat/completions", payload={}, headers={}, timeout_seconds=1
+        )
+
+    assert raised.value.retry_after == expected
+
+
+def test_a_request_too_large_for_the_plan_is_not_a_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("apps.integrations.llm.build_opener", lambda *args: RefusingOpener(413, {}))
+
+    with pytest.raises(ValidationProviderError):
+        UrllibJSONTransport().post_json(
+            url="https://llm.test/v1/chat/completions", payload={}, headers={}, timeout_seconds=1
+        )

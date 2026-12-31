@@ -514,6 +514,16 @@ def parse_scheduled_contact_draft(
     )
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    """`Retry-After` in seconds. An HTTP date or anything else unreadable means "not said"."""
+
+    try:
+        seconds = float(value) if value is not None else None
+    except ValueError:
+        return None
+    return seconds if seconds is not None and seconds > 0 else None
+
+
 class UrllibJSONTransport:
     def post_json(
         self,
@@ -543,7 +553,10 @@ class UrllibJSONTransport:
             if exc.code in {401, 403}:
                 raise AuthenticationError("El proveedor IA rechazó la autenticación.") from exc
             if exc.code == 429:
-                raise RateLimitError("El proveedor IA aplicó rate limit.") from exc
+                raise RateLimitError(
+                    "El proveedor IA aplicó rate limit.",
+                    retry_after=_retry_after_seconds(exc.headers.get("Retry-After")),
+                ) from exc
             if exc.code >= 500:
                 raise RetryableProviderError("El proveedor IA no está disponible.") from exc
             raise ValidationProviderError("El proveedor IA rechazó la solicitud.") from exc

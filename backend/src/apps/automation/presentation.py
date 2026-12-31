@@ -22,6 +22,8 @@ TASK_REASON_LABELS = {
     "SCHEDULED_DELIVERY_FAILED": "No se pudo enviar el contacto programado",
     "HUMAN_TASK_OPEN": "Ya hay una revisión abierta para este contacto",
     "POLICY_RECHECK_FAILED": "La revisión de seguridad no autorizó el envío",
+    "AI_UNAVAILABLE": "La IA no tuvo cupo a tiempo",
+    "WROTE_AGAIN_WHILE_WAITING": "Volvió a escribir mientras la IA esperaba",
 }
 
 TASK_REASON_NEXT_STEPS = {
@@ -35,6 +37,14 @@ TASK_REASON_NEXT_STEPS = {
     ),
     "PROVIDER_OR_SCHEMA_FAILURE": (
         "Revisá este caso manualmente y volvé a probar con el siguiente mensaje entrante."
+    ),
+    "AI_UNAVAILABLE": (
+        "Contestalo vos. Los correos que lleguen después los vuelve a intentar la IA. El tiempo "
+        "de espera se cambia en Respuestas automáticas → Cómo escribe."
+    ),
+    "WROTE_AGAIN_WHILE_WAITING": (
+        "Leé los mensajes juntos y contestá vos, así no sale una respuesta que el contacto ya "
+        "dejó atrás."
     ),
 }
 

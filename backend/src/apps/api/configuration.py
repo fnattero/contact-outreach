@@ -19,6 +19,8 @@ from apps.configuration.message_templates import (
 )
 from apps.configuration.models import (
     DEFAULT_RELEVANCE_CRITERIA,
+    MAX_AI_WAIT_HOURS,
+    MIN_AI_WAIT_HOURS,
     PromptConfiguration,
     SearchCategory,
     SearchZone,
@@ -103,6 +105,8 @@ class RelevanceFilterInputSerializer(serializers.Serializer[dict[str, Any]]):
     criteria = serializers.CharField(
         max_length=MAX_RELEVANCE_CRITERIA_LENGTH, allow_blank=True, trim_whitespace=False
     )
+    # Bounds and their wording live in the service, the single place that enforces them.
+    wait_hours = serializers.IntegerField(required=False)
 
 
 class RelevanceFilterSerializer(serializers.Serializer[dict[str, Any]]):
@@ -112,6 +116,9 @@ class RelevanceFilterSerializer(serializers.Serializer[dict[str, Any]]):
     default_criteria = serializers.CharField()
     criteria_limit = serializers.IntegerField()
     revision = serializers.IntegerField()
+    wait_hours = serializers.IntegerField()
+    wait_hours_min = serializers.IntegerField()
+    wait_hours_max = serializers.IntegerField()
 
 
 def _category_data(category: SearchCategory) -> dict[str, object]:
@@ -354,7 +361,9 @@ class MessageTemplateRevisionView(SchemaAPIView):
         )
 
 
-def _relevance_filter_data(*, mode: str, criteria: str, revision: int) -> dict[str, object]:
+def _relevance_filter_data(
+    *, mode: str, criteria: str, revision: int, wait_hours: int
+) -> dict[str, object]:
     return RelevanceFilterSerializer(
         {
             "mode": mode,
@@ -363,6 +372,9 @@ def _relevance_filter_data(*, mode: str, criteria: str, revision: int) -> dict[s
             "default_criteria": DEFAULT_RELEVANCE_CRITERIA,
             "criteria_limit": MAX_RELEVANCE_CRITERIA_LENGTH,
             "revision": revision,
+            "wait_hours": wait_hours,
+            "wait_hours_min": MIN_AI_WAIT_HOURS,
+            "wait_hours_max": MAX_AI_WAIT_HOURS,
         }
     ).data
 
@@ -378,6 +390,7 @@ class RelevanceFilterView(SchemaAPIView):
                     mode=runtime.relevance_filter_mode,
                     criteria=runtime.relevance_criteria,
                     revision=runtime.revision,
+                    wait_hours=runtime.relevance_wait_hours,
                 )
             }
         )
@@ -390,6 +403,7 @@ class RelevanceFilterView(SchemaAPIView):
                 owner=authenticated_user(request),
                 mode=cast(str, serializer.validated_data["mode"]),
                 criteria=cast(str, serializer.validated_data["criteria"]),
+                wait_hours=cast(int | None, serializer.validated_data.get("wait_hours")),
             )
         except (ValidationError, PermissionDenied) as exc:
             raise_domain_error(exc)
@@ -399,6 +413,7 @@ class RelevanceFilterView(SchemaAPIView):
                     mode=saved.relevance_filter_mode,
                     criteria=saved.relevance_criteria,
                     revision=saved.revision,
+                    wait_hours=saved.relevance_wait_hours,
                 )
             }
         )

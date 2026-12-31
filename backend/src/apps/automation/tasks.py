@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from celery import shared_task
 
+from apps.automation.ai_queue import (
+    DRAIN_SOFT_TIME_LIMIT_SECONDS,
+    DRAIN_TIME_LIMIT_SECONDS,
+    drain_ai_queue,
+)
 from apps.automation.execution import (
     AUTOMATIC_KINDS,
     deliver_authorized_outbound,
@@ -101,3 +106,12 @@ def recover_automation_actions() -> int:
         complete_scheduled_contact_attempt(message_id)
         queued += 1
     return queued
+
+
+@shared_task(  # type: ignore[untyped-decorator]
+    name="automation.drain_ai_queue",
+    soft_time_limit=DRAIN_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=DRAIN_TIME_LIMIT_SECONDS,
+)
+def drain_ai_queue_task() -> dict[str, int]:
+    return drain_ai_queue()

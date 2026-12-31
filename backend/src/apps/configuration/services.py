@@ -16,6 +16,10 @@ from apps.audit.services import record_event
 from apps.configuration.models import (
     DEFAULT_AUTOMATIC_REPLY_PROMPT,
     DEFAULT_RELEVANCE_CRITERIA,
+    DEFAULT_RELEVANCE_WAIT_HOURS,
+    DEFAULT_REPLY_WAIT_HOURS,
+    MAX_AI_WAIT_HOURS,
+    MIN_AI_WAIT_HOURS,
     BusinessProfile,
     PromptConfiguration,
     SearchCategory,
@@ -36,6 +40,18 @@ class RuntimePromptConfiguration:
     relevance_filter_mode: str
     relevance_criteria: str
     revision: int
+    reply_wait_hours: int = DEFAULT_REPLY_WAIT_HOURS
+    relevance_wait_hours: int = DEFAULT_RELEVANCE_WAIT_HOURS
+
+
+def _clean_wait_hours(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{label} tiene que ser una cantidad entera de horas.")
+    if not MIN_AI_WAIT_HOURS <= value <= MAX_AI_WAIT_HOURS:
+        raise ValidationError(
+            f"{label} tiene que estar entre {MIN_AI_WAIT_HOURS} y {MAX_AI_WAIT_HOURS} horas."
+        )
+    return value
 
 
 def _clean_prompt(value: str, *, label: str, max_length: int) -> str:
@@ -85,6 +101,8 @@ def runtime_prompt_configuration(owner_id: int | None) -> RuntimePromptConfigura
         relevance_filter_mode=configured.relevance_filter_mode,
         relevance_criteria=_clean_relevance_criteria(configured.relevance_criteria),
         revision=configured.revision,
+        reply_wait_hours=configured.reply_wait_hours,
+        relevance_wait_hours=configured.relevance_wait_hours,
     )
 
 
@@ -94,6 +112,7 @@ def _prompt_audit_state(configuration: PromptConfiguration) -> dict[str, object]
         "automatic_reply_prompt_sha256": hashlib.sha256(
             configuration.automatic_reply_prompt.encode("utf-8")
         ).hexdigest(),
+        "reply_wait_hours": configuration.reply_wait_hours,
     }
 
 
@@ -107,14 +126,20 @@ def _relevance_filter_audit_state(configuration: PromptConfiguration) -> dict[st
             configuration.relevance_criteria.encode("utf-8")
         ).hexdigest(),
         "relevance_criteria_characters": len(configuration.relevance_criteria),
+        "relevance_wait_hours": configuration.relevance_wait_hours,
     }
 
 
 @transaction.atomic
-def save_relevance_filter(*, owner: User, mode: str, criteria: str) -> PromptConfiguration:
+def save_relevance_filter(
+    *, owner: User, mode: str, criteria: str, wait_hours: int | None = None
+) -> PromptConfiguration:
     membership = require_user_capability(owner, Capability.MANAGE_CONFIGURATION)
     if mode not in PromptConfiguration.RelevanceFilterMode.values:
         raise ValidationError("El modo del filtro no es válido.")
+    clean_wait = (
+        None if wait_hours is None else _clean_wait_hours(wait_hours, label="La espera del filtro")
+    )
     clean_criteria = _clean_relevance_criteria(criteria)
     if mode != PromptConfiguration.RelevanceFilterMode.OFF and not clean_criteria:
         raise ValidationError("Escribí el criterio antes de activar el filtro.")
@@ -133,6 +158,8 @@ def save_relevance_filter(*, owner: User, mode: str, criteria: str) -> PromptCon
         action = "relevance_filter.updated"
     configuration.relevance_filter_mode = mode
     configuration.relevance_criteria = clean_criteria
+    if clean_wait is not None:
+        configuration.relevance_wait_hours = clean_wait
     configuration.full_clean()
     configuration.save()
     record_event(
@@ -150,9 +177,15 @@ def save_automatic_reply_prompt(
     *,
     owner: User,
     automatic_reply_prompt: str,
+    reply_wait_hours: int | None = None,
 ) -> PromptConfiguration:
     membership = require_user_capability(owner, Capability.MANAGE_AUTOMATION)
     clean_prompt = _clean_automatic_reply_prompt(automatic_reply_prompt)
+    clean_wait = (
+        None
+        if reply_wait_hours is None
+        else _clean_wait_hours(reply_wait_hours, label="La espera de las respuestas")
+    )
     configuration = (
         PromptConfiguration.objects.select_for_update()
         .filter(workspace=membership.workspace)
@@ -167,6 +200,8 @@ def save_automatic_reply_prompt(
         configuration.revision += 1
         action = "prompt_configuration.updated"
     configuration.automatic_reply_prompt = clean_prompt
+    if clean_wait is not None:
+        configuration.reply_wait_hours = clean_wait
     configuration.full_clean()
     configuration.save()
     record_event(

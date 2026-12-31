@@ -522,6 +522,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "automation.recover_actions",
         "schedule": 60.0,
     },
+    "drain-ai-queue": {
+        "task": "automation.drain_ai_queue",
+        "schedule": 60.0,
+    },
     "dispatch-scheduled-contacts": {
         "task": "automation.dispatch_scheduled_contacts",
         "schedule": 60.0,

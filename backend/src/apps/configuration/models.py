@@ -30,6 +30,11 @@ DEFAULT_AUTOMATIC_REPLY_PROMPT = "\n\n".join(
     )
 )
 
+MIN_AI_WAIT_HOURS = 1
+MAX_AI_WAIT_HOURS = 72
+DEFAULT_REPLY_WAIT_HOURS = 6
+DEFAULT_RELEVANCE_WAIT_HOURS = 24
+
 DEFAULT_RELEVANCE_CRITERIA = (
     "Nos sirven los negocios que reparan, mantienen o rebobinan equipos con motor eléctrico: "
     "talleres electromecánicos, bobinados de motores, service de herramientas eléctricas, "
@@ -257,7 +262,29 @@ class PromptConfiguration(TimestampedUUIDModel):
         default=RelevanceFilterMode.LENIENT,
     )
     relevance_criteria = models.TextField(default=DEFAULT_RELEVANCE_CRITERIA, blank=True)
+    # How long work waits for the AI provider's quota before it stops waiting: a reply then goes
+    # to a person and a business enters the campaign without being reviewed.
+    reply_wait_hours = models.PositiveSmallIntegerField(
+        default=DEFAULT_REPLY_WAIT_HOURS,
+        validators=[MinValueValidator(MIN_AI_WAIT_HOURS), MaxValueValidator(MAX_AI_WAIT_HOURS)],
+    )
+    relevance_wait_hours = models.PositiveSmallIntegerField(
+        default=DEFAULT_RELEVANCE_WAIT_HOURS,
+        validators=[MinValueValidator(MIN_AI_WAIT_HOURS), MaxValueValidator(MAX_AI_WAIT_HOURS)],
+    )
     revision = models.PositiveIntegerField(default=1, editable=False)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(reply_wait_hours__gte=1, reply_wait_hours__lte=72),
+                name="prompt_reply_wait_hours_range",
+            ),
+            models.CheckConstraint(
+                condition=Q(relevance_wait_hours__gte=1, relevance_wait_hours__lte=72),
+                name="prompt_relevance_wait_hours_range",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"Prompts de {self.workspace.name}"

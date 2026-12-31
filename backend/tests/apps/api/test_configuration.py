@@ -328,3 +328,59 @@ def test_enabling_live_replies_needs_the_typed_confirmation_as_well_as_the_passw
     disabled = _post(client, reverse("api-automation-action", args=("disable-live",)), {}, csrf)
     assert disabled.status_code == 200
     assert disabled.json()["data"]["mode"] == ReplyAutomationConfiguration.Mode.SHADOW
+
+
+@pytest.mark.django_db
+def test_how_long_work_waits_for_the_ai_is_set_and_bounded_from_the_api(owner: User) -> None:
+    client = Client(enforce_csrf_checks=True)
+    client.force_login(owner)
+    csrf = _csrf(client)
+    relevance_url = reverse("api-relevance-filter")
+    writing_url = reverse("api-automation-writing-instructions")
+
+    relevance = client.get(relevance_url).json()["data"]
+    assert (relevance["wait_hours"], relevance["wait_hours_min"], relevance["wait_hours_max"]) == (
+        24,
+        1,
+        72,
+    )
+    writing = client.get(writing_url).json()["data"]
+    assert (writing["reply_wait_hours"], writing["wait_hours_min"], writing["wait_hours_max"]) == (
+        6,
+        1,
+        72,
+    )
+
+    saved = _patch(
+        client, relevance_url, {"mode": "LENIENT", "criteria": "Talleres.", "wait_hours": 48}, csrf
+    )
+    assert saved.status_code == 200
+    assert saved.json()["data"]["wait_hours"] == 48
+    # Leaving the hours out keeps the saved value.
+    kept = _patch(client, relevance_url, {"mode": "LENIENT", "criteria": "Talleres."}, csrf)
+    assert kept.json()["data"]["wait_hours"] == 48
+
+    reply = _patch(
+        client,
+        writing_url,
+        {"automatic_reply_prompt": "Tono cordial.", "reply_wait_hours": 12},
+        csrf,
+    )
+    assert reply.status_code == 200
+    assert reply.json()["data"]["reply_wait_hours"] == 12
+    assert client.get(relevance_url).json()["data"]["wait_hours"] == 48
+
+    too_short = _patch(
+        client, relevance_url, {"mode": "LENIENT", "criteria": "Talleres.", "wait_hours": 0}, csrf
+    )
+    assert too_short.status_code == 400
+    assert "entre 1 y 72 horas" in json.dumps(too_short.json(), ensure_ascii=False)
+    too_long = _patch(
+        client,
+        writing_url,
+        {"automatic_reply_prompt": "Tono cordial.", "reply_wait_hours": 73},
+        csrf,
+    )
+    assert too_long.status_code == 400
+    assert "entre 1 y 72 horas" in json.dumps(too_long.json(), ensure_ascii=False)
+    assert client.get(writing_url).json()["data"]["reply_wait_hours"] == 12

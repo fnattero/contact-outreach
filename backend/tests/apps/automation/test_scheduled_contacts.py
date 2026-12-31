@@ -41,6 +41,7 @@ from apps.contacts.models import (
 )
 from apps.contacts.services import apply_inbound_contact_effect
 from apps.integrations.contracts import (
+    RateLimitError,
     ScheduledContactDraftRequest,
     ScheduledContactDraftResult,
     ValidationProviderError,
@@ -49,6 +50,7 @@ from apps.integrations.fakes import FakeGmailProvider
 from apps.integrations.gmail import GMAIL_SCOPES
 from apps.integrations.llm import MockLLMProvider
 from apps.integrations.llm_inputs import scheduled_contact_input_character_count
+from apps.integrations.quota import connection_key, note_quota_ok, quota_blocked_until
 from apps.mailbox.crypto import encrypt_token
 from apps.mailbox.models import FakeGmailMessage, GmailConnection, InboundMessage
 
@@ -637,3 +639,90 @@ def test_celery_dispatch_creates_processes_and_recovers_scheduled_work(
     assert recover_automation_actions() == 1
     assert delivered == []
     assert reconciled == [str(attempt.outbound_message.pk)]
+
+
+class QuotaScheduledProvider(MockLLMProvider):
+    def __init__(self, refusals: int) -> None:
+        super().__init__()
+        self.refusals = refusals
+        self.drafts = 0
+
+    def draft_scheduled_contact(
+        self,
+        request: ScheduledContactDraftRequest,
+    ) -> ScheduledContactDraftResult:
+        self.drafts += 1
+        if self.drafts <= self.refusals:
+            raise RateLimitError("límite", retry_after=30)
+        return super().draft_scheduled_contact(request)
+
+
+def _scheduled_gate() -> str:
+    # The deployment default: the deterministic fake provider, no address.
+    return connection_key("fake", "", "fake-deterministic")
+
+
+@pytest.mark.django_db
+def test_without_quota_a_scheduled_message_waits_and_is_drafted_later(owner: User) -> None:
+    contact, email = _contact(owner)
+    _plan(owner, contact, email)
+    attempt_id = create_due_scheduled_attempts()[0]
+    provider = QuotaScheduledProvider(refusals=1)
+
+    waiting = process_scheduled_contact_attempt(attempt_id, provider=provider)
+
+    assert waiting.state == ScheduledContactAttempt.State.DUE
+    assert not HumanTask.objects.filter(contact=contact).exists()
+    assert quota_blocked_until(_scheduled_gate()) is not None
+    # While the provider asks to wait the dispatcher's next offer does not call it.
+    assert process_scheduled_contact_attempt(attempt_id, provider=provider).state == (
+        ScheduledContactAttempt.State.DUE
+    )
+    assert provider.drafts == 1
+
+    note_quota_ok(_scheduled_gate())
+    drafted = process_scheduled_contact_attempt(attempt_id, provider=provider)
+    assert drafted.state == ScheduledContactAttempt.State.DRAFT_REVIEW
+
+
+@pytest.mark.django_db
+def test_a_scheduled_message_lets_waiting_replies_go_first(owner: User) -> None:
+    contact, email = _contact(owner)
+    _plan(owner, contact, email)
+    attempt_id = create_due_scheduled_attempts()[0]
+    connection = _ready_gmail(owner)
+    InboundMessage.objects.create(
+        connection=connection,
+        contact=contact,
+        gmail_message_id="gmail-waiting",
+        gmail_thread_id="thread-waiting",
+        sender="ventas@taller.example",
+        external_at=timezone.now(),
+        received_at=timezone.now(),
+        ai_waiting_since=timezone.now(),
+    )
+    provider = QuotaScheduledProvider(refusals=0)
+
+    attempt = process_scheduled_contact_attempt(attempt_id, provider=provider)
+
+    assert attempt.state == ScheduledContactAttempt.State.DUE
+    assert provider.drafts == 0
+
+
+@pytest.mark.django_db
+def test_a_scheduled_message_that_waited_too_long_goes_to_a_person(owner: User) -> None:
+    contact, email = _contact(owner)
+    _plan(owner, contact, email)
+    attempt_id = create_due_scheduled_attempts()[0]
+    ScheduledContactAttempt.objects.filter(pk=attempt_id).update(
+        created_at=timezone.now() - timedelta(hours=7)
+    )
+
+    attempt = process_scheduled_contact_attempt(
+        attempt_id, provider=QuotaScheduledProvider(refusals=1)
+    )
+
+    assert attempt.state == ScheduledContactAttempt.State.HUMAN_REQUIRED
+    task = HumanTask.objects.get(contact=contact, kind="SCHEDULED_CONTACT")
+    assert task.reason == "AI_UNAVAILABLE"
+    assert "6 horas" in task.friendly_summary

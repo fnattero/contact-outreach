@@ -19,6 +19,7 @@ from apps.api.permissions import (
 from apps.api.schema import SchemaAPIView
 from apps.automation.models import ReplyAutomationConfiguration
 from apps.automation.services import set_live_mode, set_non_live_mode
+from apps.configuration.models import MAX_AI_WAIT_HOURS, MIN_AI_WAIT_HOURS
 from apps.configuration.send_mode import (
     disable_live_sending,
     enable_live_sending,
@@ -53,6 +54,17 @@ class LiveConfirmationSerializer(serializers.Serializer[dict[str, object]]):
 
 class WritingInstructionsSerializer(serializers.Serializer[dict[str, object]]):
     automatic_reply_prompt = serializers.CharField(max_length=4000)
+    # Bounds and their wording live in the service, the single place that enforces them.
+    reply_wait_hours = serializers.IntegerField(required=False)
+
+
+def _writing_data(*, prompt: str, reply_wait_hours: int) -> dict[str, object]:
+    return {
+        "automatic_reply_prompt": prompt,
+        "reply_wait_hours": reply_wait_hours,
+        "wait_hours_min": MIN_AI_WAIT_HOURS,
+        "wait_hours_max": MAX_AI_WAIT_HOURS,
+    }
 
 
 def _configuration_data(configuration: ReplyAutomationConfiguration) -> dict[str, object]:
@@ -145,7 +157,14 @@ class WritingInstructionsView(SchemaAPIView):
 
     def get(self, request: Request) -> Response:
         runtime = runtime_prompt_configuration(authenticated_user(request).pk)
-        return Response({"data": {"automatic_reply_prompt": runtime.automatic_reply_prompt}})
+        return Response(
+            {
+                "data": _writing_data(
+                    prompt=runtime.automatic_reply_prompt,
+                    reply_wait_hours=runtime.reply_wait_hours,
+                )
+            }
+        )
 
     def patch(self, request: Request) -> Response:
         serializer = WritingInstructionsSerializer(data=request.data)
@@ -156,10 +175,20 @@ class WritingInstructionsView(SchemaAPIView):
                 automatic_reply_prompt=cast(
                     str, serializer.validated_data["automatic_reply_prompt"]
                 ),
+                reply_wait_hours=cast(
+                    int | None, serializer.validated_data.get("reply_wait_hours")
+                ),
             )
         except (PermissionDenied, ValidationError) as exc:
-            raise serializers.ValidationError(str(exc)) from exc
-        return Response({"data": {"automatic_reply_prompt": saved.automatic_reply_prompt}})
+            raise_domain_error(exc)
+        return Response(
+            {
+                "data": _writing_data(
+                    prompt=saved.automatic_reply_prompt,
+                    reply_wait_hours=saved.reply_wait_hours,
+                )
+            }
+        )
 
 
 def _send_mode_data() -> dict[str, object]:
