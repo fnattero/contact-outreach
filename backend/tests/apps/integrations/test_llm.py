@@ -4,6 +4,7 @@ import json
 from email.message import Message
 from typing import Any
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import pytest
 
@@ -440,6 +441,34 @@ def test_default_json_transport_parses_bounded_object(monkeypatch: pytest.Monkey
     )
 
     assert result == JSONResponse(status_code=200, payload={"ok": True})
+
+
+class RecordingOpener(FakeOpener):
+    def __init__(self) -> None:
+        self.requests: list[Request] = []
+
+    def open(self, request: object, timeout: float) -> FakeURLResponse:
+        assert isinstance(request, Request)
+        self.requests.append(request)
+        return super().open(request, timeout)
+
+
+def test_default_json_transport_names_the_app_instead_of_urllib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opener = RecordingOpener()
+    monkeypatch.setattr("apps.integrations.llm.build_opener", lambda *args: opener)
+
+    UrllibJSONTransport().post_json(
+        url="https://llm.test/v1/chat/completions",
+        payload={"model": "test"},
+        headers={"Authorization": "Bearer external-secret"},
+        timeout_seconds=1,
+    )
+
+    (request,) = opener.requests
+    assert request.get_header("User-agent") == "contact-outreach/0.1"
+    assert request.get_header("Authorization") == "Bearer external-secret"
 
 
 class RefusingOpener:

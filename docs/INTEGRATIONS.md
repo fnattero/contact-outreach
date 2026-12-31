@@ -140,7 +140,9 @@ Implementaciones:
 
 URLs rechazan userinfo/query/fragment; HTTP sólo para destinos locales/privados explícitamente
 permitidos y no siguen redirects con Authorization. API key se resuelve desde ciphertext/fallback
-de entorno al construir el adaptador.
+de entorno al construir el adaptador. Cada request se identifica con `User-Agent:
+contact-outreach/0.1`: el valor por defecto de urllib lo rechazan firewalls de algunos proveedores
+(Groq responde 403, que se leería como una clave rechazada).
 
 Embeddings:
 

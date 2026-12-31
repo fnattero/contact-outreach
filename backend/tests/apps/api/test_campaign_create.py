@@ -240,6 +240,35 @@ def test_field_level_rules_reject_out_of_range_values(
     assert field in _field_errors(campaign_api.create(**{field: value}))
 
 
+def _post_without(campaign_api: _Fixture, field: str, **overrides: object):
+    payload = campaign_api.payload(**overrides)
+    del payload[field]
+    return campaign_api.client.post(
+        reverse("api-campaigns"),
+        data=json.dumps(payload),
+        content_type="application/json",
+        HTTP_X_CSRFTOKEN=campaign_api.csrf,
+    )
+
+
+@pytest.mark.django_db
+def test_a_campaign_without_reminder_needs_no_waiting_days(campaign_api: _Fixture) -> None:
+    response = _post_without(campaign_api, "reminder_delay_days", reminder_enabled=False)
+
+    assert response.status_code == 201, response.json()
+    campaign = Campaign.objects.get(pk=response.json()["data"]["id"])
+    assert campaign.reminder_enabled is False
+    assert campaign.reminder_delay_days == 3
+
+
+@pytest.mark.django_db
+def test_a_campaign_with_reminder_must_say_how_many_days_to_wait(campaign_api: _Fixture) -> None:
+    response = _post_without(campaign_api, "reminder_delay_days", reminder_enabled=True)
+
+    assert response.status_code == 400
+    assert "reminder_delay_days" in _field_errors(response)
+
+
 @pytest.mark.django_db
 def test_model_rules_enforced_by_the_service_map_back_onto_fields(campaign_api: _Fixture) -> None:
     errors = _field_errors(
