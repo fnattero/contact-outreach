@@ -21,19 +21,35 @@ MAX_RELEASES = 240
 RELEASE_PATTERN = re.compile(r"^20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\.\d+$")
 SCHEMA_VERSION_PATTERN = re.compile(r"^v?\d{1,3}\.\d{1,3}\.\d{1,3}(?:[-+][A-Za-z0-9.-]+)?$")
 
-# The release-level STAC catalogs currently expose ``schema:version`` as null.
-# Keep the schema contract pinned to versions reviewed against the official
-# Overture schema/release notes. A new release must be reviewed and added here
-# before it can be imported; guessing from a date or silently accepting drift
-# would make the importer fail open.
-REVIEWED_RELEASE_SCHEMA_VERSIONS: Mapping[str, str] = {
+
+class ReleaseDiscoveryError(RuntimeError):
+    pass
+
+
+# Overture declares ``schema:version`` in each release catalog. A release is accepted when its
+# schema major version is one the importer reads; the Arrow schema and every row are still
+# validated during the import, so a drifted field fails closed there. Releases published before
+# the catalogs declared a version keep the version reviewed for them.
+SUPPORTED_SCHEMA_MAJOR_VERSIONS = frozenset({1, 2})
+LEGACY_RELEASE_SCHEMA_VERSIONS: Mapping[str, str] = {
     "2026-06-17.0": "v1.17.0",
     "2026-07-22.0": "v1.18.0",
 }
 
 
-class ReleaseDiscoveryError(RuntimeError):
-    pass
+def normalize_schema_version(value: object) -> str:
+    """Return ``vMAJOR.MINOR.PATCH`` for a declared schema version, or raise."""
+
+    if not isinstance(value, str) or not SCHEMA_VERSION_PATTERN.fullmatch(value):
+        raise ReleaseDiscoveryError("El release Overture declara una versión de esquema inválida.")
+    return value if value.startswith("v") else f"v{value}"
+
+
+def is_supported_schema_version(value: object) -> bool:
+    if not isinstance(value, str) or not SCHEMA_VERSION_PATTERN.fullmatch(value):
+        return False
+    major = int(value.removeprefix("v").split(".", 1)[0])
+    return major in SUPPORTED_SCHEMA_MAJOR_VERSIONS
 
 
 class CatalogTransport(Protocol):
@@ -226,28 +242,23 @@ def discover_release(
         raise ReleaseDiscoveryError("El catálogo del release Overture no contiene JSON.") from exc
     if not isinstance(release_metadata, Mapping) or release_metadata.get("id") != selected:
         raise ReleaseDiscoveryError("El catálogo Overture no coincide con el release solicitado.")
-    reviewed_schema_version = REVIEWED_RELEASE_SCHEMA_VERSIONS.get(selected)
-    if reviewed_schema_version is None:
-        raise ReleaseDiscoveryError(
-            "El release Overture todavía no fue revisado contra una versión de esquema compatible."
-        )
     declared_schema_version = release_metadata.get("schema:version")
     if declared_schema_version is None:
-        schema_version = reviewed_schema_version
-    elif isinstance(declared_schema_version, str) and SCHEMA_VERSION_PATTERN.fullmatch(
-        declared_schema_version
-    ):
-        schema_version = (
-            declared_schema_version
-            if declared_schema_version.startswith("v")
-            else f"v{declared_schema_version}"
-        )
-        if schema_version != reviewed_schema_version:
+        schema_version = LEGACY_RELEASE_SCHEMA_VERSIONS.get(selected, "")
+        if not schema_version:
+            raise ReleaseDiscoveryError("El release Overture no declara su versión de esquema.")
+    else:
+        schema_version = normalize_schema_version(declared_schema_version)
+        legacy_version = LEGACY_RELEASE_SCHEMA_VERSIONS.get(selected)
+        if legacy_version is not None and schema_version != legacy_version:
             raise ReleaseDiscoveryError(
                 "El esquema declarado por Overture no coincide con la versión revisada."
             )
-    else:
-        raise ReleaseDiscoveryError("El release Overture declara una versión de esquema inválida.")
+    if not is_supported_schema_version(schema_version):
+        raise ReleaseDiscoveryError(
+            f"El release Overture usa el esquema {schema_version}, que esta versión de la app "
+            "todavía no sabe leer."
+        )
     return ReleaseDescriptor(
         release_id=selected,
         schema_version=schema_version,

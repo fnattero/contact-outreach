@@ -494,6 +494,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "overture.discover_releases",
         "schedule": 86_400.0,
     },
+    "recover-overture-import-queue": {
+        "task": "overture.recover_import_queue",
+        "schedule": 300.0,
+    },
     "recover-extraction-runs": {
         "task": "campaigns.recover_extraction_runs",
         "schedule": 60.0,

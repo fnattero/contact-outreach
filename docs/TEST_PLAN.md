@@ -111,11 +111,19 @@ Coverage nunca sustituye negativos. En CI (`.github/workflows/ci.yml`) cada push
 - UI multiprovincia: mapa clickeable por provincia, expand/search/select all/clear por provincia,
   fieldsets/keyboard, snapshots no cambian si se edita seed.
 - Release/partition constraints: independent READY, mixed-release rejection, missing coverage copy
-  incluye provincia y acción Datos de búsqueda.
+  incluye provincia y acción Avanzado → Zonas con datos.
 - Dos provincias lejanas generan dos `record_batch_reader` con bboxes acotados; luego exact
   point-in-polygon. Nunca un bbox combinado.
 - Import streaming, duplicate GERS, schema/taxonomy/basic_category fail closed, permanently_closed,
   source/license/NOTICE, max rows, lock, rollback/activation/retention provincial.
+- Releases: versión mayor de esquema soportada aceptada sin cambiar código, mayor nueva o inválida
+  rechazada, release viejo sin versión declarada; chequeo diario elige el más nuevo legible.
+- Licencias por fuente (esquema 2.x) aceptadas y lugares con licencia no aceptada excluidos y
+  contados sin abortar la provincia.
+- Lugares malformados: uno aislado se excluye y se cuenta; muchos abortan la carga; una provincia
+  con más de cien partidos (Buenos Aires) se carga.
+- Fila de cargas: orden de llegada, una a la vez, sin duplicar provincia, falla registrada en
+  palabras simples sin datos internos, lock ocupado, huérfanos recuperados y fila reanudada.
 - Backfill legacy CABA y preservación de cobertura inesperada histórica.
 - SearchQuery usa partition de distrito; orden/cursor/replay stable, rules/confidence/raw cap y cero
   sockets durante campaña.

@@ -79,10 +79,29 @@ STAC/S3 oficiales definidos en código, batches streaming, máximo configurable 
 GERS ID, exclusión `permanently_closed` y validación fail-closed de schema, taxonomy,
 `basic_category`, provenance, licencias y NOTICE.
 
+Releases: el catálogo STAC de cada release declara `schema:version`; se acepta si su versión mayor
+está en `SUPPORTED_SCHEMA_MAJOR_VERSIONS` (hoy 1 y 2). Los releases viejos que no la declaraban
+conservan la versión revisada en `LEGACY_RELEASE_SCHEMA_VERSIONS`. Una versión mayor nueva se
+rechaza hasta revisar el importador. El chequeo diario guarda además el release más nuevo que la app
+puede leer (`importable_release`); las cargas usan ése.
+
+Licencias: desde el esquema 2.x cada fuente declara su licencia y se usa ésa; para releases
+anteriores la licencia sale del nombre del dataset. Sólo se aceptan Apache-2.0, CC0-1.0 y
+CDLA-Permissive-2.0. Un lugar con una fuente de otra licencia (o un dataset desconocido sin licencia
+declarada) queda afuera y se cuenta en `places_with_unaccepted_license`; no aborta la provincia.
+
+Un lugar con un valor malformado o desmedido (texto demasiado largo, caracteres de control, listas
+de más de cien elementos) también queda afuera y se cuenta en `invalid_places_excluded`. Si son más
+de 50 y más del 1 % de lo leído, se trata como un cambio de formato y la carga aborta. Un cambio de
+forma (taxonomía, procedencia vacía, campos faltantes) aborta siempre.
+
 `OvertureRelease` separa identidad/metadatos de `OvertureCoveragePartition`. Cada provincia puede
 estar IMPORTING/READY/FAILED/SUPERSEDED independientemente. Activar una nueva partición no cambia
-otras; campañas sólo combinan READY del mismo release. Beat consulta metadata una vez por día; sólo
-un POST admin+CSRF inicia import en cola `maintenance` concurrency=1.
+otras; campañas sólo combinan READY del mismo release. Beat consulta metadata una vez por día. Un
+POST admin+CSRF encola una provincia o todas las que faltan como `OvertureImportRequest`; la tarea
+`overture.run_import_queue` (cola `maintenance`, concurrency=1) carga la más vieja bajo el lock del
+catálogo y encadena la siguiente. Beat corre `overture.recover_import_queue` cada cinco minutos:
+marca como fallidas las cargas que un worker detenido dejó en curso y reanuda una fila sin tarea.
 
 El snapshot legacy activo se backfillea como CABA cuando coincide con cobertura esperada;
 cobertura inesperada queda histórica. No se reescriben migraciones previas. La retención protege

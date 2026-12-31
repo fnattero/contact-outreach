@@ -93,7 +93,7 @@ del cutover. Nunca se editan las migraciones Overture existentes.
 La UI selecciona provincias y distritos jerárquicos; cada provincia carga un mapa SVG local de sus
 distritos seleccionables y conserva lista/búsqueda como respaldo. Al iniciar discovery, una
 transacción congela zonas/rubros y resuelve una partición `READY` por provincia, todas del mismo
-`OvertureRelease`. Si falta una, aborta con el nombre y el camino “Datos de búsqueda”.
+`OvertureRelease`. Si falta una, aborta con el nombre y el camino “Avanzado → Zonas con datos”.
 
 Maintenance ejecuta un `record_batch_reader` por bbox provincial. El import transmite lotes,
 deduplica GERS ID dentro del release, valida schema/taxonomía/proveniencia/licencias y aplica

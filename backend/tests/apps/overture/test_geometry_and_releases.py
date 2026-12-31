@@ -137,7 +137,7 @@ def test_release_discovery_uses_reviewed_schema_when_official_stac_value_is_null
     assert descriptor.schema_version == "v1.18.0"
 
 
-def test_release_discovery_rejects_unknown_release_even_when_stac_schema_is_null() -> None:
+def test_release_discovery_rejects_a_new_release_that_does_not_declare_its_schema() -> None:
     release_id = "2026-08-19.0"
 
     def transport(url: str, *, timeout_seconds: float, max_bytes: int) -> bytes:
@@ -146,7 +146,7 @@ def test_release_discovery_rejects_unknown_release_even_when_stac_schema_is_null
             return _catalog(child_href=f"./{release_id}/catalog.json", latest=release_id)
         return _release_catalog(release_id=release_id, schema_version=None)
 
-    with pytest.raises(ReleaseDiscoveryError, match="todavía no fue revisado"):
+    with pytest.raises(ReleaseDiscoveryError, match="no declara su versión de esquema"):
         discover_release(release_id, transport=transport)
 
 
@@ -159,6 +159,42 @@ def test_release_discovery_rejects_schema_that_differs_from_reviewed_version() -
 
     with pytest.raises(ReleaseDiscoveryError, match="no coincide"):
         discover_latest_release(transport=transport)
+
+
+@pytest.mark.parametrize(
+    ("declared", "expected"), [("2.1.0", "v2.1.0"), ("v2.0.0", "v2.0.0"), ("1.20.0", "v1.20.0")]
+)
+def test_release_discovery_accepts_a_new_release_with_a_supported_schema_major(
+    declared: str, expected: str
+) -> None:
+    """A monthly release no longer needs a code change: the declared schema major decides."""
+
+    release_id = "2026-12-16.0"
+
+    def transport(url: str, *, timeout_seconds: float, max_bytes: int) -> bytes:
+        del timeout_seconds, max_bytes
+        if url == OFFICIAL_STAC_URL:
+            return _catalog(child_href=f"./{release_id}/catalog.json", latest=release_id)
+        return _release_catalog(release_id=release_id, schema_version=declared)
+
+    descriptor = discover_release(release_id, transport=transport)
+
+    assert descriptor.release_id == release_id
+    assert descriptor.schema_version == expected
+
+
+@pytest.mark.parametrize("declared", ["3.0.0", "v0.9.1", "not-a-version", 2])
+def test_release_discovery_rejects_an_unsupported_or_invalid_schema(declared: object) -> None:
+    release_id = "2026-12-16.0"
+
+    def transport(url: str, *, timeout_seconds: float, max_bytes: int) -> bytes:
+        del timeout_seconds, max_bytes
+        if url == OFFICIAL_STAC_URL:
+            return _catalog(child_href=f"./{release_id}/catalog.json", latest=release_id)
+        return _release_catalog(release_id=release_id, schema_version=declared)
+
+    with pytest.raises(ReleaseDiscoveryError, match="esquema"):
+        discover_release(release_id, transport=transport)
 
 
 class _TransportResponse:

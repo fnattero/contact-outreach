@@ -35,8 +35,8 @@ from apps.overture.models import (
 )
 from apps.overture.reader import BBox, OverturePlaceReader, validate_bbox
 from apps.overture.releases import (
-    REVIEWED_RELEASE_SCHEMA_VERSIONS,
     ReleaseDescriptor,
+    is_supported_schema_version,
     official_places_source_uri,
     official_release_catalog_url,
     validate_release_id,
@@ -46,6 +46,9 @@ MAX_CATALOG_PLACES = 500_000
 MAX_ZONES = 256
 MAX_TOTAL_BOUNDARY_BYTES = 4 * 1024 * 1024
 DEFAULT_BATCH_SIZE = 1_000
+# Malformed places tolerated before a load is treated as a format change and stopped.
+MAX_INVALID_PLACES = 50
+MAX_INVALID_PLACE_RATIO = 0.01
 _TEXT_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 OVERTURE_ATTRIBUTION = "Overture Maps Foundation, overturemaps.org"
 FOURSQUARE_NOTICE = (
@@ -54,6 +57,10 @@ FOURSQUARE_NOTICE = (
     "Changed: 2026-03-18. NOTICE.txt: "
     "https://opensource.foursquare.com/places-notice-txt/"
 )
+# Licenses a place's sources may carry. Since schema 2.x Overture declares the license of every
+# source; a source with any other license keeps its place out of the catalog.
+ACCEPTED_SOURCE_LICENSES = frozenset({"Apache-2.0", "CC0-1.0", "CDLA-Permissive-2.0"})
+# Releases before schema 2.x did not declare the license, so it comes from the dataset name.
 SOURCE_LICENSES = {
     "alltheplaces": "CC0-1.0",
     "brightquery": "CDLA-Permissive-2.0",
@@ -81,6 +88,26 @@ class OvertureImportError(RuntimeError):
 
 class OvertureSchemaError(OvertureImportError):
     pass
+
+
+class InvalidPlaceValue(OvertureSchemaError):
+    """One place carries a malformed or oversized value (overlong text, too many items).
+
+    Unlike a changed shape, which stops the load, such a place is left out up to a tolerance.
+    """
+
+
+class UnacceptedSourceLicense(OvertureSchemaError):
+    """One place cites a source whose license is not accepted: the place is left out."""
+
+
+def source_license(dataset_key: str, declared: object) -> str | None:
+    """The license a source contributes, ``""`` for none, or ``None`` when not accepted."""
+
+    if isinstance(declared, str) and declared.strip():
+        license_id = declared.strip()
+        return license_id if license_id in ACCEPTED_SOURCE_LICENSES else None
+    return SOURCE_LICENSES.get(dataset_key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,9 +192,9 @@ def _text(value: object, *, max_length: int, required: bool = False) -> str:
     else:
         result = ""
     if _TEXT_CONTROL_PATTERN.search(result):
-        raise OvertureSchemaError("Overture devolvió texto con caracteres de control.")
+        raise InvalidPlaceValue("Overture devolvió texto con caracteres de control.")
     if len(result) > max_length:
-        raise OvertureSchemaError("Overture devolvió un campo de texto demasiado largo.")
+        raise InvalidPlaceValue("Overture devolvió un campo de texto demasiado largo.")
     if required and not result:
         raise OvertureSchemaError("Overture omitió un campo de texto obligatorio.")
     return result
@@ -193,12 +220,12 @@ def _string_list(value: object, *, max_items: int, max_length: int) -> list[str]
 
 def _json_safe(value: object, *, depth: int = 0) -> object:
     if depth > 8:
-        raise OvertureSchemaError("Overture devolvió metadatos demasiado anidados.")
+        raise InvalidPlaceValue("Overture devolvió metadatos demasiado anidados.")
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise OvertureSchemaError("Overture devolvió un número no finito.")
+            raise InvalidPlaceValue("Overture devolvió un número no finito.")
         return value
     if isinstance(value, Decimal):
         return str(value)
@@ -206,7 +233,7 @@ def _json_safe(value: object, *, depth: int = 0) -> object:
         return value.isoformat()
     if isinstance(value, Mapping):
         if len(value) > 100:
-            raise OvertureSchemaError("Overture devolvió demasiados campos anidados.")
+            raise InvalidPlaceValue("Overture devolvió demasiados campos anidados.")
         result: dict[str, object] = {}
         for key, child in value.items():
             if not isinstance(key, str):
@@ -215,7 +242,7 @@ def _json_safe(value: object, *, depth: int = 0) -> object:
         return result
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         if len(value) > 100:
-            raise OvertureSchemaError("Overture devolvió demasiados valores anidados.")
+            raise InvalidPlaceValue("Overture devolvió demasiados valores anidados.")
         return [_json_safe(child, depth=depth + 1) for child in value]
     raise OvertureSchemaError("Overture devolvió un tipo de metadato inesperado.")
 
@@ -414,8 +441,10 @@ def _source_metadata(
 ) -> tuple[object, object, list[str], tuple[str, ...]]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         raise OvertureSchemaError("Overture omitió la procedencia del lugar.")
-    if not value or len(value) > 100:
-        raise OvertureSchemaError("Overture devolvió una procedencia vacía o excesiva.")
+    if not value:
+        raise OvertureSchemaError("Overture devolvió una procedencia vacía.")
+    if len(value) > 100:
+        raise InvalidPlaceValue("Overture devolvió una procedencia excesiva.")
     safe_sources = _json_safe(value)
     provenance: dict[str, list[dict[str, object]]] = {}
     datasets: list[str] = []
@@ -424,15 +453,15 @@ def _source_metadata(
         source = _mapping(raw_source)
         dataset = _text(source.get("dataset"), max_length=120, required=True)
         dataset_key = normalize_search_text(dataset).replace(" ", "")
-        if dataset_key not in SOURCE_LICENSES:
-            raise OvertureSchemaError(
-                f"Overture devolvió una fuente sin licencia revisada: {dataset_key}."
+        contributed = source_license(dataset_key, source.get("license"))
+        if contributed is None:
+            raise UnacceptedSourceLicense(
+                f"Overture devolvió una fuente sin licencia aceptada: {dataset_key}."
             )
         if dataset not in datasets:
             datasets.append(dataset)
-        source_license = SOURCE_LICENSES[dataset_key]
-        if source_license and source_license not in licenses:
-            licenses.append(source_license)
+        if contributed and contributed not in licenses:
+            licenses.append(contributed)
         property_path = _text(source.get("property"), max_length=300) or "/"
         raw_update_time = source.get("update_time")
         update_time = (
@@ -570,12 +599,20 @@ def _prepare_zones(definitions: Iterable[ZoneDefinition]) -> tuple[_PreparedZone
     return tuple(prepared)
 
 
+def _zone_manifest_hash(manifest: list[dict[str, str]]) -> str:
+    # The manifest is built here from the configured zones (at most MAX_ZONES), not read from
+    # Overture, so the per-place size limits of ``_json_safe`` do not apply: a province such as
+    # Buenos Aires has more than a hundred districts.
+    encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _boundary_manifest_hash(zones: tuple[_PreparedZone, ...]) -> str:
     manifest = [
         {"code": zone.code, "boundary_hash": zone.geometry.sha256}
         for zone in sorted(zones, key=lambda item: item.code)
     ]
-    return _canonical_hash(manifest)
+    return _zone_manifest_hash(manifest)
 
 
 def _combined_bbox(zones: tuple[_PreparedZone, ...]) -> BBox:
@@ -815,13 +852,13 @@ def _validate_persisted_source_provenance(
             if not isinstance(dataset, str) or not dataset.strip():
                 raise _activation_error("un lugar no conserva procedencia válida")
             dataset_key = normalize_search_text(dataset).replace(" ", "")
-            if dataset_key not in SOURCE_LICENSES:
-                raise _activation_error("un lugar conserva una fuente sin licencia revisada")
+            contributed = source_license(dataset_key, raw_source.get("license"))
+            if contributed is None:
+                raise _activation_error("un lugar conserva una fuente sin licencia aceptada")
             if dataset not in datasets:
                 datasets.append(dataset)
-            source_license = SOURCE_LICENSES[dataset_key]
-            if source_license and source_license not in expected_place_licenses:
-                expected_place_licenses.append(source_license)
+            if contributed and contributed not in expected_place_licenses:
+                expected_place_licenses.append(contributed)
             raw_property = raw_source.get("property")
             property_path = raw_property.strip() if isinstance(raw_property, str) else ""
             if not property_path or property_path == "/":
@@ -872,9 +909,8 @@ def _validate_snapshot_for_activation(snapshot: OvertureDatasetSnapshot) -> None
         raise _activation_error("el origen Places no es el oficial")
     if snapshot.taxonomy_version != release_id:
         raise _activation_error("la versión de taxonomía no coincide con el release")
-    reviewed_schema_version = REVIEWED_RELEASE_SCHEMA_VERSIONS.get(release_id)
-    if reviewed_schema_version is None or snapshot.schema_version != reviewed_schema_version:
-        raise _activation_error("la versión de esquema no fue revisada para este release")
+    if not is_supported_schema_version(snapshot.schema_version):
+        raise _activation_error("la versión de esquema no es una que la app sepa leer")
     required_versions = (
         snapshot.schema_version,
         snapshot.importer_version,
@@ -984,7 +1020,7 @@ def _validate_snapshot_for_activation(snapshot: OvertureDatasetSnapshot) -> None
         ):
             raise _activation_error("el bbox de una frontera no coincide")
         manifest.append({"code": zone.code, "boundary_hash": zone.boundary_hash})
-    if _canonical_hash(manifest) != snapshot.boundary_manifest_sha256:
+    if _zone_manifest_hash(manifest) != snapshot.boundary_manifest_sha256:
         raise _activation_error("el manifest de fronteras no coincide")
 
     links = snapshot.place_zone_links
@@ -1198,6 +1234,8 @@ def import_snapshot(
     permanently_closed_count = 0
     missing_taxonomy_count = 0
     null_confidence_count = 0
+    unaccepted_license_count = 0
+    invalid_place_count = 0
     place_batch: list[OverturePlace] = []
     link_batch: list[OverturePlaceZone] = []
     try:
@@ -1210,7 +1248,20 @@ def import_snapshot(
             ),
         ):
             streamed_count += 1
-            parsed = _parse_place(row)
+            try:
+                parsed = _parse_place(row)
+            except UnacceptedSourceLicense:
+                unaccepted_license_count += 1
+                continue
+            except InvalidPlaceValue:
+                # One malformed place (for example an overlong name) is left out. Many of them
+                # mean the format changed, and the whole load stops instead.
+                invalid_place_count += 1
+                if invalid_place_count > max(
+                    MAX_INVALID_PLACES, streamed_count * MAX_INVALID_PLACE_RATIO
+                ):
+                    raise
+                continue
             if parsed.overture_id in seen_ids:
                 duplicate_count += 1
                 continue
@@ -1338,6 +1389,8 @@ def import_snapshot(
             "permanently_closed_excluded": permanently_closed_count,
             "places_without_taxonomy": missing_taxonomy_count,
             "places_without_confidence": null_confidence_count,
+            "places_with_unaccepted_license": unaccepted_license_count,
+            "invalid_places_excluded": invalid_place_count,
             "place_limit": max_places,
         }
         snapshot.save(

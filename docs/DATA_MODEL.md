@@ -127,6 +127,17 @@ boundary/import hashes, conteos, validaciones, source/license metadata y timesta
 `(release, province_code, import_revision)` y a lo sumo una active READY por provincia. Una falla
 no desactiva otra partición READY.
 
+### OvertureReleaseCheck y OvertureImportRequest
+
+`OvertureReleaseCheck` registra cada chequeo diario del catálogo: releases publicados, el último, y
+el más nuevo que la app puede leer (`importable_release` y su versión de esquema), con el motivo si
+el último no se puede leer.
+
+`OvertureImportRequest` es un pedido de carga de una provincia: código/nombre, release, estado
+`QUEUED|RUNNING|SUCCEEDED|FAILED`, quién lo pidió, partición resultante, inicio/fin y un motivo de
+falla en palabras simples (nunca un traceback). A lo sumo un pedido `QUEUED` o `RUNNING` por
+provincia.
+
 ### OvertureDatasetZone
 
 Distrito congelado dentro de una partición: SearchZone origen, código/nombre/nivel, geometría,

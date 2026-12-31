@@ -226,6 +226,11 @@ suspensión, contexto insuficiente o kill switch impiden autorización.
 `SUPERSEDED` después de activar atómicamente la nueva de esa provincia. Releases no mezclan filas
 ejecutables de distintas versiones.
 
+`OvertureImportRequest`: `QUEUED -> RUNNING -> SUCCEEDED|FAILED`. Sólo pasa a `RUNNING` el pedido
+más viejo y sólo mientras se tiene el lock del catálogo, así que nunca hay dos cargas a la vez. Un
+`RUNNING` encontrado con el lock libre quedó huérfano (worker detenido) y pasa a `FAILED` con un
+motivo que invita a reintentar. Un `FAILED` no cambia; reintentar crea un pedido nuevo.
+
 `SearchRun`: `PENDING -> RUNNING -> SUCCEEDED|RETRY_WAIT|FAILED_PERMANENT|CANCELLED`.
 `BackgroundJob`: `PENDING -> RUNNING -> SUCCEEDED|RETRY_WAIT|FAILED|CANCELLED`. Recovery de
 heartbeat sólo repite operaciones internas/idempotentes; efectos externos consultan su agregado.
