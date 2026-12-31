@@ -246,7 +246,8 @@ nunca se reenvía a ciegas.
 ### FR-09 Un recordatorio sin respuesta
 
 Cada campaña puede habilitar un único recordatorio, con demora default de tres días calendario
-desde `sent_at` confirmado. El vencimiento se mueve a la siguiente ventana laboral de la campaña.
+desde `sent_at` confirmado; sin recordatorio, la demora no se pide y queda en su default. El
+vencimiento se mueve a la siguiente ventana laboral de la campaña.
 Se responde en el hilo original, preservando Subject, References e In-Reply-To.
 
 Respuesta humana genuina, Contacto manual, baja o bounce cancelan el recordatorio; auto-reply no.

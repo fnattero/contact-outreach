@@ -90,7 +90,8 @@ class CampaignCreateSerializer(serializers.Serializer[dict[str, Any]]):
     approval_mode = serializers.ChoiceField(choices=Campaign.ApprovalMode.choices)
     confirm_live = serializers.BooleanField(default=False)
     reminder_enabled = serializers.BooleanField(default=False)
-    reminder_delay_days = serializers.IntegerField(min_value=1, max_value=32767)
+    # Only meaningful with the reminder on; the form leaves it out when the reminder is off.
+    reminder_delay_days = serializers.IntegerField(min_value=1, max_value=32767, required=False)
     location_text = serializers.CharField(max_length=300)
     objective = serializers.IntegerField(min_value=1)
     max_raw_records = serializers.IntegerField(min_value=1)
@@ -182,6 +183,12 @@ class CampaignCreateSerializer(serializers.Serializer[dict[str, Any]]):
                     for province in provinces
                 ):
                     fail("zones", "Elegí al menos un distrito en cada provincia seleccionada.")
+        if "reminder_delay_days" not in attrs:
+            if attrs["reminder_enabled"]:
+                fail("reminder_delay_days", "Indicá cuántos días esperar antes del recordatorio.")
+            else:
+                default_delay = Campaign._meta.get_field("reminder_delay_days").default
+                attrs["reminder_delay_days"] = default_delay
         if attrs["delivery_mode"] == Campaign.DeliveryMode.LIVE and not attrs["confirm_live"]:
             fail("confirm_live", "Confirmá explícitamente antes de habilitar el modo en vivo.")
         if errors:

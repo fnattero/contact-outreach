@@ -524,6 +524,11 @@ def _retry_after_seconds(value: str | None) -> float | None:
     return seconds if seconds is not None and seconds > 0 else None
 
 
+# urllib's default "Python-urllib/x.y" is refused by some providers' edge firewalls (Groq
+# answers 403, which reads as a rejected key), so every request names the app.
+USER_AGENT = "contact-outreach/0.1"
+
+
 class UrllibJSONTransport:
     def post_json(
         self,
@@ -536,7 +541,7 @@ class UrllibJSONTransport:
         request = Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers},
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT, **headers},
             method="POST",
         )
         try:
