@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
@@ -12,6 +13,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
 from django.test import Client, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -195,7 +197,12 @@ def _running_overture_campaign(
     *,
     selection_zone: SearchZone | None = None,
     manifest_sha256: str = "",
+    place_sources: list[dict[str, object]] | None = None,
+    place_provenance: dict[str, list[dict[str, object]]] | None = None,
+    place_licenses: list[str] | None = None,
+    source_counts: dict[str, int] | None = None,
 ) -> tuple[Campaign, OvertureDatasetSnapshot, CampaignZoneSelection]:
+    licenses = place_licenses if place_licenses is not None else ["CDLA-Permissive-2.0"]
     snapshot_zone = SearchZone.objects.exclude(boundary_hash="").order_by("pk").first()
     assert snapshot_zone is not None
     selected_zone = selection_zone or snapshot_zone
@@ -220,8 +227,8 @@ def _running_overture_campaign(
         place_count=1,
         zone_count=1,
         taxonomy_code_count=0,
-        source_counts={"meta": 1},
-        source_licenses=["CDLA-Permissive-2.0"],
+        source_counts=source_counts if source_counts is not None else {"meta": 1},
+        source_licenses=sorted(licenses),
         attribution=OVERTURE_ATTRIBUTION,
         notices=[],
         validation_results={"passed": True, "place_limit": 500_000},
@@ -248,7 +255,8 @@ def _running_overture_campaign(
         longitude=-58.42,
         confidence=0.9,
         operating_status="open",
-        sources=[
+        sources=place_sources
+        or [
             {
                 "dataset": "meta",
                 "record_id": "restore",
@@ -257,7 +265,8 @@ def _running_overture_campaign(
                 "confidence": None,
             }
         ],
-        field_provenance={
+        field_provenance=place_provenance
+        or {
             "/": [
                 {
                     "dataset": "meta",
@@ -267,8 +276,8 @@ def _running_overture_campaign(
                 }
             ]
         },
-        source_licenses=["CDLA-Permissive-2.0"],
-        license="CDLA-Permissive-2.0",
+        source_licenses=licenses,
+        license=", ".join(licenses),
         source_payload_hash="e" * 64,
     )
     OverturePlaceZone.objects.create(
@@ -443,6 +452,132 @@ def test_verify_restore_rejects_partial_place_catalog(
     with override_settings(PRIVATE_STORAGE_ROOT=private_catalog_dir, MIN_FREE_DISK_BYTES=1):
         with pytest.raises(CommandError, match="conteo de lugares inconsistente"):
             call_command("verify_restore", verbosity=0)
+
+
+def _schema_2_place(uberall_license: str) -> dict[str, Any]:
+    # Schema 2.x declares each source's license, including datasets the name table does not know.
+    return {
+        "place_sources": [
+            {
+                "dataset": "Uberall",
+                "license": uberall_license,
+                "property": "",
+                "record_id": "uberall-1",
+                "update_time": "2026-12-10T20:01:31.508Z",
+                "confidence": 0.95,
+            },
+            {
+                "dataset": "AllThePlaces",
+                "license": "CC0-1.0",
+                "property": "/properties/websites",
+                "record_id": "atp-1",
+                "update_time": "2026-12-09T00:00:00Z",
+                "confidence": None,
+            },
+            {
+                "dataset": "Overture",
+                "license": "CDLA-Permissive-2.0",
+                "property": "/properties/confidence",
+                "record_id": None,
+                "update_time": "2026-12-11T15:27:28Z",
+                "confidence": None,
+            },
+        ],
+        "place_provenance": {
+            "/": [
+                {
+                    "dataset": "Uberall",
+                    "record_id": "uberall-1",
+                    "update_time": "2026-12-10T20:01:31.508Z",
+                    "confidence": 0.95,
+                }
+            ],
+            "/properties/websites": [
+                {
+                    "dataset": "AllThePlaces",
+                    "record_id": "atp-1",
+                    "update_time": "2026-12-09T00:00:00Z",
+                    "confidence": None,
+                }
+            ],
+            "/properties/confidence": [
+                {
+                    "dataset": "Overture",
+                    "record_id": "",
+                    "update_time": "2026-12-11T15:27:28Z",
+                    "confidence": None,
+                }
+            ],
+        },
+        # In source order, as the importer stores them: not alphabetical.
+        "place_licenses": ["CDLA-Permissive-2.0", "CC0-1.0"],
+        "source_counts": {"AllThePlaces": 1, "Overture": 1, "Uberall": 1},
+    }
+
+
+@pytest.mark.django_db
+def test_verify_restore_accepts_schema_2_declared_source_licenses(
+    owner: User,
+    private_catalog_dir: Path,
+) -> None:
+    _running_overture_campaign(owner, **_schema_2_place("CDLA-Permissive-2.0"))
+
+    with override_settings(PRIVATE_STORAGE_ROOT=private_catalog_dir, MIN_FREE_DISK_BYTES=1):
+        call_command("verify_restore", verbosity=0)
+
+
+@pytest.mark.django_db
+def test_verify_restore_rejects_a_declared_license_the_importer_does_not_accept(
+    owner: User,
+    private_catalog_dir: Path,
+) -> None:
+    _, snapshot, _ = _running_overture_campaign(owner, **_schema_2_place("CDLA-Permissive-2.0"))
+    # Activation refuses such a source, so only a damaged restore could carry one.
+    corrupted = _schema_2_place("Proprietary")["place_sources"]
+    table = connection.ops.quote_name(OverturePlace._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"UPDATE {table} SET sources = %s WHERE snapshot_id = %s",
+            [json.dumps(corrupted), snapshot.pk.hex],
+        )
+
+    with override_settings(PRIVATE_STORAGE_ROOT=private_catalog_dir, MIN_FREE_DISK_BYTES=1):
+        with pytest.raises(CommandError, match="procedencia o licencias de lugares inválidas"):
+            call_command("verify_restore", verbosity=0)
+
+
+@pytest.mark.django_db
+def test_verify_restore_rejects_a_place_left_without_zone(
+    owner: User,
+    private_catalog_dir: Path,
+) -> None:
+    _, snapshot, _ = _running_overture_campaign(owner)
+    table = connection.ops.quote_name(OverturePlaceZone._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(f"DELETE FROM {table} WHERE snapshot_id = %s", [snapshot.pk.hex])
+
+    with override_settings(PRIVATE_STORAGE_ROOT=private_catalog_dir, MIN_FREE_DISK_BYTES=1):
+        with pytest.raises(CommandError, match="vínculos lugar-zona incompletos"):
+            call_command("verify_restore", verbosity=0)
+
+
+@pytest.mark.django_db
+def test_verify_restore_looks_up_unlinked_places_without_a_not_in_scan(
+    owner: User,
+    private_catalog_dir: Path,
+) -> None:
+    _running_overture_campaign(owner)
+
+    with override_settings(PRIVATE_STORAGE_ROOT=private_catalog_dir, MIN_FREE_DISK_BYTES=1):
+        with CaptureQueriesContext(connection) as queries:
+            call_command("verify_restore", verbosity=0)
+
+    place_table = OverturePlace._meta.db_table
+    assert not [
+        query["sql"]
+        for query in queries.captured_queries
+        if f'NOT ("{place_table}"."id" IN' in query["sql"]
+    ]
 
 
 @pytest.mark.django_db

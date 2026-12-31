@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.db.models import F
+from django.db.models import Exists, F, OuterRef
 
 from apps.campaigns.models import Campaign
 from apps.catalogs.models import Catalog
@@ -23,10 +23,10 @@ from apps.overture.importer import (
     FOURSQUARE_DATASET_KEYS,
     FOURSQUARE_NOTICE,
     OVERTURE_ATTRIBUTION,
-    SOURCE_LICENSES,
+    source_license,
 )
 from apps.overture.matching import normalize_search_text
-from apps.overture.models import OvertureDatasetSnapshot
+from apps.overture.models import OvertureDatasetSnapshot, OverturePlaceZone
 from apps.overture.releases import official_places_source_uri
 
 
@@ -116,8 +116,12 @@ def _verify_snapshot_catalog(
     invalid_links = snapshot.place_zone_links.exclude(
         place__snapshot_id=F("snapshot_id")
     ) | snapshot.place_zone_links.exclude(zone__snapshot_id=F("snapshot_id"))
-    linked_place_ids = snapshot.place_zone_links.values_list("place_id", flat=True).distinct()
-    if invalid_links.exists() or snapshot.places.exclude(pk__in=linked_place_ids).exists():
+    # An anti-join on the (place, zone) index. ``exclude(pk__in=<subquery>)`` becomes NOT IN, which
+    # Postgres cannot hash for a whole province and rescans per place: hours for 330,000 places.
+    unlinked_places = snapshot.places.filter(
+        ~Exists(OverturePlaceZone.objects.filter(snapshot_id=snapshot.pk, place_id=OuterRef("pk")))
+    )
+    if invalid_links.exists() or unlinked_places.exists():
         failures.append(f"{label} tiene vínculos lugar-zona incompletos o cruzados")
 
     source_counts: dict[str, int] = {}
@@ -136,7 +140,8 @@ def _verify_snapshot_catalog(
             source_metadata_invalid = True
             continue
         place_datasets: set[str] = set()
-        place_licenses: set[str] = set()
+        # Ordered as the importer stores them, so the joined license label compares exactly.
+        place_licenses: list[str] = []
         expected_provenance: dict[str, list[dict[str, object]]] = {}
         for source in sources:
             if not isinstance(source, dict):
@@ -147,14 +152,14 @@ def _verify_snapshot_catalog(
                 source_metadata_invalid = True
                 continue
             dataset = " ".join(dataset.strip().split())
-            dataset_key = _source_dataset_key(dataset)
-            if dataset_key not in SOURCE_LICENSES:
+            # The importer's own rule: a declared license (schema 2.x) wins over the dataset name.
+            contributed = source_license(_source_dataset_key(dataset), source.get("license"))
+            if contributed is None:
                 source_metadata_invalid = True
                 continue
             place_datasets.add(dataset)
-            source_license = SOURCE_LICENSES[dataset_key]
-            if source_license:
-                place_licenses.add(source_license)
+            if contributed and contributed not in place_licenses:
+                place_licenses.append(contributed)
             raw_property = source.get("property")
             property_path = (
                 " ".join(raw_property.strip().split())
@@ -185,7 +190,7 @@ def _verify_snapshot_catalog(
             source_metadata_invalid = True
         if field_provenance != expected_provenance or "/" not in expected_provenance:
             source_metadata_invalid = True
-        if license_label != ", ".join(sorted(place_licenses))[:500]:
+        if license_label != ", ".join(place_licenses)[:500]:
             source_metadata_invalid = True
         if (
             not isinstance(payload_hash, str)
