@@ -74,7 +74,10 @@ sólo el dump no debe poder descifrar API keys, client secret ni refresh token.
    `verify_restore --require-kill-switch` y recién entonces levanta el stack.
 5. `verify_restore` rechaza migraciones pendientes, catálogos PDF ausentes/hash inválido, refresh
    tokens o credenciales de integración no descifrables, snapshots no `READY` usados por campañas
-   activas, poco disco o live efectivo sin kill switch. Nunca imprime valores ni ciphertext.
+   activas, poco disco o live efectivo sin kill switch. Nunca imprime valores ni ciphertext. La
+   procedencia de cada lugar se valida con la misma regla de licencias que usa el importador (en el
+   esquema 2.x, la licencia declarada por cada fuente). Con dos provincias cargadas (461.000 lugares)
+   tarda unos 30 segundos en un servidor modesto.
 6. Revisar manualmente en **Zonas con datos** los hashes de cobertura, conteos, fuentes, licencias,
    notices y atribución restaurados; después revisar Gmail y health y completar el checklist live.
 
