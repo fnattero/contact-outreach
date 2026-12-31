@@ -114,10 +114,27 @@ motor; no reencolar efectos Gmail hasta reconciliar estados `SENDING|RECONCILING
   misma fila/idempotencia. Campañas cerradas, Contactos/restricciones, emails inválidos, PDFs rotos,
   tareas humanas o confirmación Gmail bloquean la acción.
 
+### IA sin cupo
+
+Cuando el proveedor de IA responde "demasiadas solicitudes" o está caído un momento, las respuestas,
+el filtro y la comunicación programada esperan su turno (INTEGRATIONS §4.7). Beat corre
+`automation.drain_ai_queue` cada minuto. Señales: en Correos una respuesta muestra "Esperando a la
+IA" y la hora en que pasa a una persona; en el detalle de campaña, cuántos negocios esperan el filtro;
+en Jobs, filas `RETRY_WAIT` con próximo intento. El freno vive en Redis: borrarlo
+(claves `*:ai-quota-gate:*`) sólo provoca un intento más, nunca saltea la fila ni un plazo. Los plazos se
+cambian en Respuestas automáticas → Cómo escribe y en Audiencia → Filtro, sin deploy. Groq gratis
+renueva su cupo diario de a poco (un pedido cada ~15 minutos por modelo), así que la fila avanza sola.
+
+Toda tarea Celery sin ruta explícita va a la cola `default` (`CELERY_TASK_DEFAULT_QUEUE`), que el
+worker general consume; un test compara las rutas con las colas de `supervisord.conf`. Si un deploy
+anterior dejó mensajes en la lista `celery` de Redis, nadie los va a consumir: después de un backup se
+borra esa clave y los barridos de Beat reconstruyen el trabajo desde PostgreSQL.
+
 ### Filtro de audiencia
 
 Si el proveedor de IA falla, el filtro conserva los prospectos y deja una fila de veredicto con
-`status=ERROR`; en la lista de audiencia esos negocios aparecen sin evaluación. Para detenerlo al
+`status=ERROR`; en la lista de audiencia esos negocios aparecen sin evaluación. Si sólo está sin
+cupo, esperan como `WAITING` hasta el plazo configurado y recién entonces quedan `ERROR`. Para detenerlo al
 instante basta poner el modo en Desactivado en Ajustes → Filtro de audiencia: no requiere deploy.
 Cada prospecto evaluado usa del orden de mil tokens; el modelo del filtro puede ser más económico
 que el de las respuestas (Integraciones).

@@ -140,7 +140,8 @@ reemplazar el cache relacional por un vector store sin cambiar el contrato de do
 
 Nuevas campañas iniciales realizan **cero** llamadas `analyze` y cero redacción: rubro/zonas/email
 determinan audiencia y el mensaje fijo se compone en dominio. Cuando el filtro de audiencia no está
-`OFF`, el descubrimiento hace a lo sumo una llamada `screen_prospect` por prospecto (§4.6); una
+`OFF`, el descubrimiento hace a lo sumo una llamada `screen_prospect` respondida por prospecto
+(§4.6); un rechazo por cupo no cuenta y se reintenta desde la fila (§4.7); una
 campaña congelada antes del filtro no tiene la clave `prospect_screening` y se trata como `OFF`. `analyze` y `classify_reply` permanecen
 temporalmente para leer/reprocesar únicamente flujos legacy permitidos; `AIAnalysis` histórico es
 read-only y nunca se regenera para enviar una campaña completada.
@@ -160,8 +161,9 @@ caracteres), con schema estricto, `temperature=0` y validación local siempre.
   puede cambiar el formato ni el significado de los veredictos.
 - El modo (`OFF`, `OBSERVE`, `LENIENT`, `STRICT`) decide qué veredicto descarta, en código. No forma
   parte del hash de entrada, así que cambiar de modo reutiliza el veredicto guardado.
-- Un solo intento, sin batch: cualquier falla del proveedor conserva el prospecto y queda registrada
-  y redactada en `ProspectRelevanceVerdict`.
+- Sin batch. Falta de cupo o caída breve del proveedor ponen el prospecto en la fila de §4.7 con una
+  fila `WAITING`; cualquier otra falla —y la espera vencida— conserva el prospecto y queda
+  registrada y redactada en `ProspectRelevanceVerdict` como `ERROR`.
 - El filtro puede usar su propio modelo (`relevance_llm_model`) y, opcionalmente, su propio servicio
   (`relevance_llm_provider`, `relevance_llm_base_url` y clave cifrada propia). Con el proveedor vacío
   comparte la conexión de las respuestas. Con proveedor propio el modelo es obligatorio y la clave de
@@ -169,6 +171,32 @@ caracteres), con schema estricto, `temperature=0` y validación local siempre.
   viaja a un servicio para el que no se cargó. La campaña congela proveedor, dirección y modelo en
   `prompt_snapshot["prospect_screening"]`, nunca la clave; una campaña congelada antes de este cambio
   usa la conexión de las respuestas.
+
+### 4.7 Espera por cupo del proveedor
+
+Un 429, un 5xx, un timeout o una falla de red (`RetryableProviderError` que no es ambiguo) significan
+"esperá", no "fallé". Un pedido rechazado (4xx, incluido 413), una clave inválida o una salida que no
+valida no mejoran esperando y siguen su camino terminal de siempre.
+
+- **Freno compartido por conexión.** La clave es proveedor + dirección + modelo: Groq, por ejemplo,
+  cuenta el cupo de cada modelo por separado, así que el filtro y las respuestas no se frenan entre sí
+  si usan modelos distintos. El freno vive en el cache (Redis) y dura lo que pidió el proveedor en
+  `Retry-After` (5 s a 1 h); sin ese dato, 60 s duplicando hasta 15 min. Perderlo sólo cuesta un
+  rechazo más, que lo vuelve a cerrar. Un éxito lo abre.
+- **Orden y plazos en PostgreSQL.** Una respuesta espera con `InboundMessage.ai_waiting_since`; un
+  prospecto, con una fila `ProspectRelevanceVerdict` `WAITING`. Nadie se adelanta: una respuesta o un
+  prospecto nuevo se pone en la fila sin llamar si hay otro esperando antes para la misma conexión.
+  Esperar no cuesta llamadas.
+- **Vaciado.** Beat corre `automation.drain_ai_queue` cada minuto, con lock en cache y un presupuesto
+  de 30 s: primero las respuestas (más viejas primero, por `received_at`), después el filtro (por
+  la primera espera). Saltea una conexión todavía frenada, salvo lo que ya venció, que sale sin llamar.
+  Los intentos de comunicación programada quedan `DUE` mientras haya respuestas esperando o el freno
+  esté cerrado; el dispatcher los vuelve a ofrecer cada minuto.
+- **Plazos.** Respuestas y comunicación programada: `PromptConfiguration.reply_wait_hours` (default 6,
+  1–72) desde que llegó el correo o se creó el intento; al vencer abren `HumanTask` `AI_UNAVAILABLE`.
+  Filtro: `relevance_wait_hours` (default 24, 1–72) desde la primera espera del prospecto; al vencer
+  queda `ERROR` y el prospecto entra sin revisar (falla abierta).
+- El job de la respuesta o del prospecto queda `RETRY_WAIT` con `next_retry_at`, nunca `FAILED`.
 
 ### 4.2 ReplyDecisionRequest
 
@@ -315,8 +343,9 @@ marca delivery; HumanTask permanece.
 | DNS MX | hasta 3 diferidos | invalid/inconclusive; retry visible en Contactos; humano si redirect |
 | Website | uno por página dentro de presupuesto | fallback auditable |
 | Embeddings | máximo 3 técnicos; no fallback a facts no seleccionados | HumanTask/provider failure cuando hacen falta facts |
-| LLM decide | máximo 3 técnicos; rate limits diferidos | HumanTask/provider failure; nunca auto fallback |
-| LLM screen prospect | sin retry; una sola llamada con timeout corto | falla abierta: el prospecto se conserva y el error queda redactado en la fila de veredicto |
+| LLM decide | máximo 3 técnicos; cupo/caída esperan en fila (§4.7) hasta el límite configurado | HumanTask `AI_UNAVAILABLE` o provider failure; nunca auto fallback |
+| LLM screen prospect | timeout corto; cupo/caída esperan en fila (§4.7) hasta el límite configurado | falla abierta: el prospecto se conserva y el error queda redactado en la fila de veredicto |
+| LLM contacto programado | cupo/caída: el intento queda `DUE` detrás de las respuestas (§4.7) | HumanTask `AI_UNAVAILABLE` o provider failure |
 | Gmail send/reply | no retry ciego | RECONCILING o FAILED/HumanTask |
 | Gmail sync | 3; fallback history 404 | conexión degradada, UI disponible |
 | Notification | retry + reconciliation por Message-ID | FAILED; task durable |

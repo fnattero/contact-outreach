@@ -158,7 +158,7 @@ coinciden con Railway real.
 | FR-02 Contactos/restricciones | 4, 5, 7 | API/UI, rechecks de dominio y borrado de datos con bloqueo permanente |
 | FR-03/04 Geografía/Overture | 2, 4, 5, 7 | maintenance, partitions y mapa/lista |
 | FR-05–10 Campaign/Gmail | 2, 4, 5, 7 | durable jobs, delivery/reconciliation y E2E |
-| FR-11–15 IA/automation/relaciones | 4, 5, 7 | manifests/policy/tasks/limits/kill switches |
+| FR-11–15 IA/automation/relaciones | 4, 5, 7 | manifests/policy/tasks/limits/kill switches; fila por cupo de IA con plazos (A-073 a A-076) |
 | FR-16/17 Contact UI/métricas | 4, 5, 7 | REST projections y responsive frontend |
 | FR-18 Internet readiness | 2, 3, 5, 7, 8 | only-public frontend, private networking y staging |
 | FR-19 Estado/idempotencia/audit | 2–7 | services/constraints/jobs/OpenAPI/audit |

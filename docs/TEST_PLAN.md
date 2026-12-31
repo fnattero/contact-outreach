@@ -125,8 +125,10 @@ Coverage nunca sustituye negativos. En CI (`.github/workflows/ci.yml`) cada push
 - Nueva campaña produce cero calls `analyze`/draft/classify; con el filtro de audiencia en `OFF`
   produce cero calls de cualquier tipo, y con el filtro activo exactamente una `screen_prospect` por
   prospecto evaluado.
-- Filtro de audiencia: matriz modo × veredicto; falla abierta ante cada error de proveedor con una
-  sola llamada; caché por prospecto que un cambio de modo reutiliza y un cambio de criterio o de
+- Filtro de audiencia: matriz modo × veredicto; falla abierta ante cada error de proveedor que no es
+  de cupo con una sola llamada; sin cupo el prospecto espera `WAITING` sin llamar de nuevo, la
+  campaña sigue buscando, el vaciado los revisa del más viejo al más nuevo, saltea un modelo todavía
+  frenado y al vencer el plazo conserva el prospecto sin llamar; caché por prospecto que un cambio de modo reutiliza y un cambio de criterio o de
   sitio invalida; prospecto no elegible nunca llega al modelo; texto hostil del sitio es dato; el
   último prospecto descartado igual deja la campaña lista para aprobar; Recuperar es permanente, no
   llama de nuevo al proveedor y se suma a la audiencia preparada durante la revisión.
@@ -217,6 +219,12 @@ Coverage nunca sustituye negativos. En CI (`.github/workflows/ci.yml`) cada push
   reservations; AUTO_REPLY_KILL_SWITCH checked immediately pre-send.
 - Recheck regression: an automatic reply sent later in another thread for the same Contact does
   not stale an already prepared decision, while later human/manual context still blocks.
+- AI quota queue: 429/5xx/timeout put the reply in line (job `RETRY_WAIT`, no task); later replies
+  queue behind it without a call; the drain answers oldest first once the gate opens; past the
+  configured hours it opens `AI_UNAVAILABLE`; a second message from the contact sends the earlier one
+  to a person; a manual reply takes it out of line; 4xx/bad key/invalid output still open a task at
+  once; the gate follows `Retry-After` within 5 s–1 h and backs off without it; one drain at a time;
+  Correos shows the deadline and the API bounds the hours to 1–72.
 
 ## 11. Redirect E2E y alerts
 
@@ -248,6 +256,8 @@ failed but task open; duplicate/reconciliation idempotent; vendedor not recipien
   result in no send/task as specified.
 - Genuine interaction pushes due >= topic cadence; confirmed scheduled send computes from sent_at.
 - New thread and no campaign same-day reservation; topic approval never changes Contact exclusion.
+- Without AI quota, or while replies wait, the attempt stays `DUE` without a call and is drafted once
+  quota returns; past the reply wait it opens an `AI_UNAVAILABLE` task.
 
 ## 13. Resumen y UX
 

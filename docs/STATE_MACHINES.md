@@ -46,9 +46,13 @@ Estados: `DISCOVERED`, `EMAIL_FOUND`, `ENRICHED`, `ANALYZED`, `SKIPPED_NO_EMAIL`
 
 | Desde | Hacia | Condición |
 | --- | --- | --- |
+| ENRICHED | ENRICHED | El proveedor del filtro está sin cupo: el prospecto espera su turno con un veredicto `WAITING` y la campaña no pasa a aprobación |
 | ENRICHED | SKIPPED_IRRELEVANT | El filtro de audiencia descartó el prospecto según el modo congelado de la campaña |
 | ENRICHED | QUEUED / SKIPPED_DUPLICATE | Elegibilidad, sin intervención del filtro |
 | SKIPPED_IRRELEVANT | ENRICHED | Una persona lo recupera; sólo con la campaña en `DISCOVERING` o `AWAITING_APPROVAL` |
+
+Veredicto del filtro: `WAITING -> VALID|ERROR`, nunca al revés. Una fila `WAITING` se reemplaza
+cuando el prospecto sale de la fila; `ERROR` por espera vencida conserva el prospecto.
 
 Un descarte limpia `error_stage` y `last_error`: la causa vive en el evento de auditoría y en la
 fila de veredicto. Tras un descarte siempre se vuelve a evaluar la aprobación de la campaña, para
@@ -168,6 +172,11 @@ Estados: `PENDING`, `SHADOW_RECORDED`, `NO_ACTION`, `AUTO_ELIGIBLE`, `AUTHORIZED
 | PENDING/AUTO_ELIGIBLE/AUTHORIZED/EXECUTING | MANUAL_REPLY_RECORDED | Sync confirma una respuesta escrita directamente en Gmail |
 | EXECUTING | HUMAN_REQUIRED | Fallo o ambigüedad requiere intervención |
 | PENDING/AUTO_ELIGIBLE/AUTHORIZED/EXECUTING | FAILED | Error persistido; sin reclamo de éxito |
+
+Antes de `PENDING` una respuesta puede esperar cupo del proveedor: `InboundMessage.ai_waiting_since`
+se fija sin crear `ReplyDecision`, y se limpia al decidir, al vencer (`FAILED` + HumanTask
+`AI_UNAVAILABLE`), cuando el contacto vuelve a escribir (`FAILED` + HumanTask
+`WROTE_AGAIN_WHILE_WAITING`) o cuando una persona ya contestó.
 
 Confianza >=0,90 es necesaria, nunca suficiente. IDs no incluidos o campos extra producen
 `HUMAN_REQUIRED/FAILED`, no fallback. El contexto válido incluye contexto global vigente y, para

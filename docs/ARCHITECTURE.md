@@ -210,7 +210,10 @@ Colas: `orchestration`, `extraction`, `enrichment`, `analysis`, `delivery`, `mai
 `notifications` y `maintenance`. Beat es el único productor periódico; un lock PostgreSQL impide
 dos schedulers efectivos.
 
-- Redis puede borrarse: jobs pendientes se reconstruyen desde PostgreSQL.
+- Redis puede borrarse: jobs pendientes se reconstruyen desde PostgreSQL. Una tarea sin ruta
+  explícita va a la cola `default` del worker general, nunca a la cola implícita `celery`.
+- La espera por cupo de IA (INTEGRATIONS §4.7) usa un freno por conexión en el cache y una fila en
+  PostgreSQL; Beat la vacía cada minuto con lock en cache, respuestas antes que el filtro.
 - Locks por campaña serializan lifecycle/aprobación; locks por Organization/EmailAddress protegen
   dedupe/restricciones; lock por Conversation protege automatización; lock por GmailConnection
   protege cursor; locks/advisory globales protegen imports.
