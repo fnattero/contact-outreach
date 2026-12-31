@@ -761,3 +761,29 @@ def test_import_leaves_out_places_whose_source_license_is_not_accepted() -> None
     assert snapshot.place_count == 1
     assert snapshot.validation_results["places_with_unaccepted_license"] == 2
     assert list(snapshot.places.values_list("name", flat=True)) == ["Business accepted"]
+
+
+@pytest.mark.django_db
+def test_one_place_with_an_overlong_value_is_left_out_instead_of_stopping_the_load() -> None:
+    overlong = _row("overlong")
+    overlong["names"] = {"primary": "x" * 400}
+
+    snapshot = _import("2026-07-22.0", _Reader([overlong, _row("fine")]))
+
+    assert snapshot.status == OvertureDatasetSnapshot.Status.READY
+    assert snapshot.place_count == 1
+    assert snapshot.validation_results["invalid_places_excluded"] == 1
+
+
+@pytest.mark.django_db
+def test_many_malformed_places_stop_the_load_as_a_format_change() -> None:
+    rows: list[Mapping[str, object]] = []
+    for index in range(60):
+        row = _row(f"bad-{index}")
+        row["names"] = {"primary": "x" * 400}
+        rows.append(row)
+
+    with pytest.raises(OvertureSchemaError, match="demasiado largo"):
+        _import("2026-07-22.0", _Reader(rows))
+
+    assert OvertureDatasetSnapshot.objects.get().status == OvertureDatasetSnapshot.Status.FAILED

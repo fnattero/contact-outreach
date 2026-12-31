@@ -46,6 +46,9 @@ MAX_CATALOG_PLACES = 500_000
 MAX_ZONES = 256
 MAX_TOTAL_BOUNDARY_BYTES = 4 * 1024 * 1024
 DEFAULT_BATCH_SIZE = 1_000
+# Malformed places tolerated before a load is treated as a format change and stopped.
+MAX_INVALID_PLACES = 50
+MAX_INVALID_PLACE_RATIO = 0.01
 _TEXT_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
 OVERTURE_ATTRIBUTION = "Overture Maps Foundation, overturemaps.org"
 FOURSQUARE_NOTICE = (
@@ -85,6 +88,13 @@ class OvertureImportError(RuntimeError):
 
 class OvertureSchemaError(OvertureImportError):
     pass
+
+
+class InvalidPlaceValue(OvertureSchemaError):
+    """One place carries a malformed or oversized value (overlong text, too many items).
+
+    Unlike a changed shape, which stops the load, such a place is left out up to a tolerance.
+    """
 
 
 class UnacceptedSourceLicense(OvertureSchemaError):
@@ -182,9 +192,9 @@ def _text(value: object, *, max_length: int, required: bool = False) -> str:
     else:
         result = ""
     if _TEXT_CONTROL_PATTERN.search(result):
-        raise OvertureSchemaError("Overture devolvió texto con caracteres de control.")
+        raise InvalidPlaceValue("Overture devolvió texto con caracteres de control.")
     if len(result) > max_length:
-        raise OvertureSchemaError("Overture devolvió un campo de texto demasiado largo.")
+        raise InvalidPlaceValue("Overture devolvió un campo de texto demasiado largo.")
     if required and not result:
         raise OvertureSchemaError("Overture omitió un campo de texto obligatorio.")
     return result
@@ -210,12 +220,12 @@ def _string_list(value: object, *, max_items: int, max_length: int) -> list[str]
 
 def _json_safe(value: object, *, depth: int = 0) -> object:
     if depth > 8:
-        raise OvertureSchemaError("Overture devolvió metadatos demasiado anidados.")
+        raise InvalidPlaceValue("Overture devolvió metadatos demasiado anidados.")
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise OvertureSchemaError("Overture devolvió un número no finito.")
+            raise InvalidPlaceValue("Overture devolvió un número no finito.")
         return value
     if isinstance(value, Decimal):
         return str(value)
@@ -223,7 +233,7 @@ def _json_safe(value: object, *, depth: int = 0) -> object:
         return value.isoformat()
     if isinstance(value, Mapping):
         if len(value) > 100:
-            raise OvertureSchemaError("Overture devolvió demasiados campos anidados.")
+            raise InvalidPlaceValue("Overture devolvió demasiados campos anidados.")
         result: dict[str, object] = {}
         for key, child in value.items():
             if not isinstance(key, str):
@@ -232,7 +242,7 @@ def _json_safe(value: object, *, depth: int = 0) -> object:
         return result
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         if len(value) > 100:
-            raise OvertureSchemaError("Overture devolvió demasiados valores anidados.")
+            raise InvalidPlaceValue("Overture devolvió demasiados valores anidados.")
         return [_json_safe(child, depth=depth + 1) for child in value]
     raise OvertureSchemaError("Overture devolvió un tipo de metadato inesperado.")
 
@@ -431,8 +441,10 @@ def _source_metadata(
 ) -> tuple[object, object, list[str], tuple[str, ...]]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         raise OvertureSchemaError("Overture omitió la procedencia del lugar.")
-    if not value or len(value) > 100:
-        raise OvertureSchemaError("Overture devolvió una procedencia vacía o excesiva.")
+    if not value:
+        raise OvertureSchemaError("Overture devolvió una procedencia vacía.")
+    if len(value) > 100:
+        raise InvalidPlaceValue("Overture devolvió una procedencia excesiva.")
     safe_sources = _json_safe(value)
     provenance: dict[str, list[dict[str, object]]] = {}
     datasets: list[str] = []
@@ -1215,6 +1227,7 @@ def import_snapshot(
     missing_taxonomy_count = 0
     null_confidence_count = 0
     unaccepted_license_count = 0
+    invalid_place_count = 0
     place_batch: list[OverturePlace] = []
     link_batch: list[OverturePlaceZone] = []
     try:
@@ -1231,6 +1244,15 @@ def import_snapshot(
                 parsed = _parse_place(row)
             except UnacceptedSourceLicense:
                 unaccepted_license_count += 1
+                continue
+            except InvalidPlaceValue:
+                # One malformed place (for example an overlong name) is left out. Many of them
+                # mean the format changed, and the whole load stops instead.
+                invalid_place_count += 1
+                if invalid_place_count > max(
+                    MAX_INVALID_PLACES, streamed_count * MAX_INVALID_PLACE_RATIO
+                ):
+                    raise
                 continue
             if parsed.overture_id in seen_ids:
                 duplicate_count += 1
@@ -1360,6 +1382,7 @@ def import_snapshot(
             "places_without_taxonomy": missing_taxonomy_count,
             "places_without_confidence": null_confidence_count,
             "places_with_unaccepted_license": unaccepted_license_count,
+            "invalid_places_excluded": invalid_place_count,
             "place_limit": max_places,
         }
         snapshot.save(
