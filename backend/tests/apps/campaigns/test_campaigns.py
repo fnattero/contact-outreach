@@ -303,7 +303,7 @@ def test_overture_campaign_requires_a_ready_coverage_snapshot(
         )
     assert str(error.value) == (
         "['Faltan los datos de Ciudad Autónoma de Buenos Aires. "
-        "Actualizalos desde Datos de búsqueda.']"
+        "Cargalos desde Avanzado → Zonas con datos.']"
     )
 
 

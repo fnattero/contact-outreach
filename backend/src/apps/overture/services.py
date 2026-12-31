@@ -27,7 +27,8 @@ from apps.overture.releases import (
     discover_release,
 )
 
-OVERTURE_IMPORTER_VERSION = "contact-outreach-overture-importer-v1"
+# v2: accepts the per-source license declared since schema 2.x.
+OVERTURE_IMPORTER_VERSION = "contact-outreach-overture-importer-v2"
 OVERTURE_MAPPING_VERSION = "contact-outreach-v1"
 SYNC_LOCK_KEY = "overture:catalog-sync:v1"
 SYNC_LOCK_SECONDS = 7 * 60 * 60
@@ -246,37 +247,58 @@ def sync_catalog(
     transport: CatalogTransport | Callable[..., bytes] | None = None,
 ) -> OvertureDatasetSnapshot:
     with _catalog_sync_lock():
-        recover_stale_imports()
-        selected_descriptor = descriptor or discover_release(release_id, transport=transport)
-        if descriptor is not None and release_id not in (None, "", descriptor.release_id):
-            raise ValidationError("El descriptor y el release Overture no coinciden.")
-        if zones is None:
-            configured = configured_zones(province_code)
-            selected_zones = configured.definitions
-            selected_boundary_version = configured.boundary_version
-            coverage = ProvinceCoverageDefinition(
-                province_id=configured.province_id,
-                province_code=configured.province_code,
-                province_name=configured.province_name,
-                province_bbox=configured.province_bbox,
-            )
-        else:
-            selected_zones = tuple(zones)
-            if not boundary_version:
-                raise ValidationError("Una importación inyectada debe indicar boundary_version.")
-            selected_boundary_version = boundary_version
-            coverage = None
-        return import_snapshot(
-            descriptor=selected_descriptor,
-            zones=selected_zones,
-            reader=reader or OfficialOverturePlaceReader(),
-            schema_version=selected_descriptor.schema_version,
-            taxonomy_version=selected_descriptor.taxonomy_version,
-            importer_version=OVERTURE_IMPORTER_VERSION,
-            mapping_version=OVERTURE_MAPPING_VERSION,
-            boundary_version=selected_boundary_version,
-            coverage=coverage,
+        return _sync_catalog_locked(
+            release_id=release_id,
+            descriptor=descriptor,
+            reader=reader,
+            zones=zones,
+            boundary_version=boundary_version,
+            province_code=province_code,
+            transport=transport,
         )
+
+
+def _sync_catalog_locked(
+    *,
+    release_id: str | None,
+    descriptor: ReleaseDescriptor | None,
+    reader: OverturePlaceReader | None,
+    zones: Iterable[ZoneDefinition] | None,
+    boundary_version: str,
+    province_code: str,
+    transport: CatalogTransport | Callable[..., bytes] | None,
+) -> OvertureDatasetSnapshot:
+    recover_stale_imports()
+    selected_descriptor = descriptor or discover_release(release_id, transport=transport)
+    if descriptor is not None and release_id not in (None, "", descriptor.release_id):
+        raise ValidationError("El descriptor y el release Overture no coinciden.")
+    if zones is None:
+        configured = configured_zones(province_code)
+        selected_zones = configured.definitions
+        selected_boundary_version = configured.boundary_version
+        coverage = ProvinceCoverageDefinition(
+            province_id=configured.province_id,
+            province_code=configured.province_code,
+            province_name=configured.province_name,
+            province_bbox=configured.province_bbox,
+        )
+    else:
+        selected_zones = tuple(zones)
+        if not boundary_version:
+            raise ValidationError("Una importación inyectada debe indicar boundary_version.")
+        selected_boundary_version = boundary_version
+        coverage = None
+    return import_snapshot(
+        descriptor=selected_descriptor,
+        zones=selected_zones,
+        reader=reader or OfficialOverturePlaceReader(),
+        schema_version=selected_descriptor.schema_version,
+        taxonomy_version=selected_descriptor.taxonomy_version,
+        importer_version=OVERTURE_IMPORTER_VERSION,
+        mapping_version=OVERTURE_MAPPING_VERSION,
+        boundary_version=selected_boundary_version,
+        coverage=coverage,
+    )
 
 
 def sync_province_coverages(

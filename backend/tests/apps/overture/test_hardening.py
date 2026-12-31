@@ -36,7 +36,12 @@ from apps.overture.models import (
     OvertureTaxonomyCode,
 )
 from apps.overture.reader import BBox
-from apps.overture.releases import OFFICIAL_STAC_URL, ReleaseCatalog, ReleaseDescriptor
+from apps.overture.releases import (
+    OFFICIAL_STAC_URL,
+    ReleaseCatalog,
+    ReleaseDescriptor,
+    ReleaseDiscoveryError,
+)
 
 
 def _square() -> dict[str, object]:
@@ -688,9 +693,27 @@ def test_release_metadata_task_persists_success_and_sanitized_failure(
     )
     monkeypatch.setattr(overture_tasks, "discover_releases", lambda: catalog)
 
+    def describe(release_id: str) -> ReleaseDescriptor:
+        if release_id == "2026-07-22.0":
+            raise ReleaseDiscoveryError("usa un esquema que la app todavía no sabe leer")
+        return ReleaseDescriptor(
+            release_id=release_id,
+            schema_version="v1.17.0",
+            taxonomy_version=release_id,
+            source_uri="s3://overturemaps-us-west-2/release/x",
+            catalog_url=OFFICIAL_STAC_URL,
+            manifest_sha256="e" * 64,
+        )
+
+    monkeypatch.setattr(overture_tasks, "discover_release", describe)
+
     assert overture_tasks.discover_releases_task.run()["status"] == "SUCCEEDED"
     succeeded = OvertureReleaseCheck.objects.get(status=OvertureReleaseCheck.Status.SUCCEEDED)
     assert succeeded.latest_release == "2026-07-22.0"
+    # The newest release the app cannot read is skipped for the previous one, and said why.
+    assert succeeded.importable_release == "2026-06-17.0"
+    assert succeeded.importable_schema_version == "v1.17.0"
+    assert "2026-07-22.0" in succeeded.error
 
     def fail_discovery() -> ReleaseCatalog:
         raise RuntimeError("credential-that-must-not-leak")
@@ -699,3 +722,107 @@ def test_release_metadata_task_persists_success_and_sanitized_failure(
     assert overture_tasks.discover_releases_task.run() == {"status": "FAILED"}
     failed = OvertureReleaseCheck.objects.get(status=OvertureReleaseCheck.Status.FAILED)
     assert "credential-that-must-not-leak" not in failed.error
+
+
+@pytest.mark.django_db
+def test_import_uses_the_license_each_source_declares_since_schema_2() -> None:
+    """Schema 2.x names the license per source, so a new provider needs no code change."""
+
+    row = _row("declared-license")
+    row["sources"] = [
+        {"dataset": "Uberall", "record_id": "u-1", "license": "CDLA-Permissive-2.0"},
+        {
+            "dataset": "Overture",
+            "property": "/properties/confidence",
+            "record_id": None,
+            "license": "CDLA-Permissive-2.0",
+        },
+    ]
+
+    snapshot = _import("2026-07-22.0", _Reader([row]))
+
+    assert snapshot.status == OvertureDatasetSnapshot.Status.READY
+    assert snapshot.place_count == 1
+    assert snapshot.source_licenses == ["CDLA-Permissive-2.0"]
+    assert snapshot.validation_results["places_with_unaccepted_license"] == 0
+
+
+@pytest.mark.django_db
+def test_import_leaves_out_places_whose_source_license_is_not_accepted() -> None:
+    restricted = _row("restricted")
+    restricted["sources"] = [{"dataset": "meta", "record_id": "r-1", "license": "ODbL-1.0"}]
+    unknown = _row("unknown-provider")
+    unknown["sources"] = [{"dataset": "someone-new", "record_id": "n-1"}]
+    accepted = _row("accepted")
+
+    snapshot = _import("2026-07-22.0", _Reader([restricted, unknown, accepted]))
+
+    assert snapshot.status == OvertureDatasetSnapshot.Status.READY
+    assert snapshot.place_count == 1
+    assert snapshot.validation_results["places_with_unaccepted_license"] == 2
+    assert list(snapshot.places.values_list("name", flat=True)) == ["Business accepted"]
+
+
+@pytest.mark.django_db
+def test_one_place_with_an_overlong_value_is_left_out_instead_of_stopping_the_load() -> None:
+    overlong = _row("overlong")
+    overlong["names"] = {"primary": "x" * 400}
+
+    snapshot = _import("2026-07-22.0", _Reader([overlong, _row("fine")]))
+
+    assert snapshot.status == OvertureDatasetSnapshot.Status.READY
+    assert snapshot.place_count == 1
+    assert snapshot.validation_results["invalid_places_excluded"] == 1
+
+
+@pytest.mark.django_db
+def test_many_malformed_places_stop_the_load_as_a_format_change() -> None:
+    rows: list[Mapping[str, object]] = []
+    for index in range(60):
+        row = _row(f"bad-{index}")
+        row["names"] = {"primary": "x" * 400}
+        rows.append(row)
+
+    with pytest.raises(OvertureSchemaError, match="demasiado largo"):
+        _import("2026-07-22.0", _Reader(rows))
+
+    assert OvertureDatasetSnapshot.objects.get().status == OvertureDatasetSnapshot.Status.FAILED
+
+
+@pytest.mark.django_db
+def test_a_province_with_more_than_a_hundred_districts_imports() -> None:
+    """Buenos Aires has 135 partidos; the zone manifest is not limited like a place payload."""
+
+    zones = [
+        ZoneDefinition(
+            code=f"d{index:03d}",
+            name=f"Distrito {index}",
+            geometry={
+                "type": "Polygon",
+                "coordinates": [
+                    [[index, 0], [index + 1, 0], [index + 1, 1], [index, 1], [index, 0]]
+                ],
+            },
+            source="fixture",
+            source_version="1",
+        )
+        for index in range(135)
+    ]
+    row = _row("inside-district-5")
+    row["geometry"] = {"type": "Point", "coordinates": [5.5, 0.5]}
+    descriptor = _descriptor("2026-07-22.0")
+
+    snapshot = import_snapshot(
+        descriptor=descriptor,
+        zones=zones,
+        reader=_Reader([row]),
+        schema_version=descriptor.schema_version,
+        taxonomy_version=descriptor.taxonomy_version,
+        importer_version="test-importer",
+        mapping_version="test-mapping",
+        boundary_version="test-boundary",
+    )
+
+    assert snapshot.status == OvertureDatasetSnapshot.Status.READY
+    assert snapshot.zone_count == 135
+    assert snapshot.place_count == 1

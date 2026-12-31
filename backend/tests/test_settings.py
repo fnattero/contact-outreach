@@ -37,6 +37,20 @@ def test_compose_uses_one_backend_service_and_private_object_storage() -> None:
     assert "[program:beat]" in supervisor
 
 
+def test_every_task_lands_on_a_queue_a_worker_consumes() -> None:
+    supervisor = (Path(__file__).resolve().parents[2] / "backend" / "supervisord.conf").read_text()
+    consumed = {
+        queue
+        for line in supervisor.splitlines()
+        if line.startswith("command=celery") and "--queues=" in line
+        for queue in line.split("--queues=", 1)[1].split()[0].split(",")
+    }
+    routed = {route["queue"] for route in production_settings.CELERY_TASK_ROUTES.values()}
+
+    assert production_settings.CELERY_TASK_DEFAULT_QUEUE in consumed
+    assert routed <= consumed
+
+
 def test_safe_runtime_defaults_use_fake_providers() -> None:
     assert settings.SEND_MODE == "dry-run"
     assert settings.SEND_KILL_SWITCH is True

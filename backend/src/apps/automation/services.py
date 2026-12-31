@@ -4,6 +4,7 @@ import re
 import secrets
 import unicodedata
 import uuid
+from datetime import timedelta
 from functools import partial
 from hashlib import sha256
 from typing import Any
@@ -17,6 +18,12 @@ from django.utils import timezone
 from apps.accounts.models import Workspace
 from apps.accounts.permissions import Capability, require_user_capability
 from apps.audit.services import record_event
+from apps.automation.ai_queue import (
+    AwaitingAIQuota,
+    older_reply_waiting,
+    start_waiting,
+    stop_waiting,
+)
 from apps.automation.candidates import persist_email_candidates
 from apps.automation.context import MandatoryContextOverflow, build_bounded_reply_context
 from apps.automation.memory import refresh_contact_memory
@@ -42,6 +49,13 @@ from apps.integrations.contracts import (
     ReplyDecisionResult,
 )
 from apps.integrations.factory import get_llm_provider
+from apps.integrations.quota import (
+    connection_key,
+    is_quota_wait,
+    note_quota_ok,
+    note_quota_wait,
+    quota_blocked_until,
+)
 from apps.prospects.email_validation import DNSMXResolver, MXResolver, MXStatus
 
 AUTO_INTENTS = frozenset(
@@ -53,6 +67,8 @@ AUTO_INTENTS = frozenset(
     }
 )
 AUTO_ACTIONS = frozenset({"REPLY", "REDIRECT_PROPOSAL"})
+# A reply that waits behind an earlier one is looked at again on the next drain.
+QUEUE_RETRY_DELAY = timedelta(seconds=60)
 NO_ACTION_INTENTS = frozenset({"POLITE_ACKNOWLEDGEMENT", "NOT_INTERESTED"})
 HUMAN_REQUIRED_INTENT_REASONS = {
     "MEETING_OR_DATE": "MEETING_OR_DATE",
@@ -603,13 +619,19 @@ def _validate_result_references(
         raise ValueError("Una redirección explícita no debe agregar información no solicitada.")
 
 
+AI_UNAVAILABLE_REASON = "AI_UNAVAILABLE"
+WROTE_AGAIN_REASON = "WROTE_AGAIN_WHILE_WAITING"
+
+
 def _failure_decision(
     *,
     inbound: Any,
     configuration: ReplyAutomationConfiguration,
     provider_name: str,
     model_name: str,
-    error: Exception,
+    error: Exception | str,
+    reason: str = "PROVIDER_OR_SCHEMA_FAILURE",
+    friendly_summary: str = "No pudimos analizar esta respuesta. Revisala antes de continuar.",
 ) -> ReplyDecision:
     with transaction.atomic():
         decision, _ = ReplyDecision.objects.get_or_create(
@@ -626,11 +648,11 @@ def _failure_decision(
                 "intent": "INSUFFICIENT_CONTEXT",
                 "action": "HUMAN",
                 "confidence": 0,
-                "human_reason": "PROVIDER_OR_SCHEMA_FAILURE",
+                "human_reason": reason,
                 "context_manifest": {},
                 "context_hash": sha256(str(inbound.pk).encode()).hexdigest(),
                 "state": ReplyDecision.State.FAILED,
-                "error": error.__class__.__name__,
+                "error": error if isinstance(error, str) else error.__class__.__name__,
             },
         )
         open_human_task(
@@ -640,10 +662,93 @@ def _failure_decision(
             inbound_id=inbound.pk,
             decision_id=decision.pk,
             kind="REPLY_REVIEW",
-            reason="PROVIDER_OR_SCHEMA_FAILURE",
-            friendly_summary="No pudimos analizar esta respuesta. Revisala antes de continuar.",
+            reason=reason,
+            friendly_summary=friendly_summary,
         )
         return decision
+
+
+def _quota_timeout_decision(
+    *,
+    inbound: Any,
+    configuration: ReplyAutomationConfiguration,
+    provider_name: str,
+    model_name: str,
+    wait_hours: int,
+) -> ReplyDecision:
+    return _failure_decision(
+        inbound=inbound,
+        configuration=configuration,
+        provider_name=provider_name,
+        model_name=model_name,
+        error="AIQuotaTimeout",
+        reason=AI_UNAVAILABLE_REASON,
+        friendly_summary=(
+            "La IA estuvo sin cupo y no pudo analizar esta respuesta dentro de las "
+            f"{wait_hours} horas de espera configuradas. Contestala vos."
+        ),
+    )
+
+
+def _hand_off_replies_waiting_for_contact(
+    inbound: Any,
+    *,
+    configuration: ReplyAutomationConfiguration,
+    provider_name: str,
+    model_name: str,
+) -> None:
+    """The contact wrote again while an earlier reply waited for the AI: a person reads both.
+
+    Answering the earlier one late, after the contact already added to it, could contradict the
+    new message or answer it twice.
+    """
+
+    from apps.mailbox.models import InboundMessage
+
+    earlier = (
+        InboundMessage.objects.filter(
+            contact_id=inbound.contact_id,
+            ai_waiting_since__isnull=False,
+            received_at__lte=inbound.received_at,
+        )
+        .exclude(pk=inbound.pk)
+        .select_related("contact__workspace", "conversation")
+    )
+    for waiting in earlier:
+        if waiting.contact is not None and waiting.conversation_id is not None:
+            _failure_decision(
+                inbound=waiting,
+                configuration=configuration,
+                provider_name=provider_name,
+                model_name=model_name,
+                error="ContactWroteAgain",
+                reason=WROTE_AGAIN_REASON,
+                friendly_summary=(
+                    "El contacto volvió a escribir mientras la IA esperaba cupo para analizar "
+                    "este correo. Revisá sus mensajes juntos."
+                ),
+            )
+        stop_waiting(waiting.pk)
+
+
+def _reply_connection(inbound: Any) -> tuple[str, str, str, int | None]:
+    """Provider, model, address and owner a reply analysis uses: the campaign's frozen ones, or
+    the workspace's for a contact who writes without a campaign."""
+
+    root = inbound.related_outbound
+    campaign = root.campaign if root is not None else None
+    if campaign is not None:
+        return (
+            campaign.llm_provider,
+            campaign.llm_model,
+            campaign.llm_base_url,
+            campaign.created_by_id,
+        )
+    workspace = inbound.contact.workspace
+    integration = IntegrationConfiguration.objects.filter(workspace=workspace).first()
+    owner_id = integration.owner_id if integration is not None else None
+    runtime = runtime_integration_configuration(owner_id)
+    return runtime.llm_provider, runtime.llm_model, runtime.llm_base_url(), owner_id
 
 
 def process_inbound_decision(
@@ -652,9 +757,32 @@ def process_inbound_decision(
     provider: LLMProvider | None = None,
     resolver: MXResolver | None = None,
 ) -> ReplyDecision | None:
+    """Analyze a reply, or put it in line for the AI provider by raising `AwaitingAIQuota`.
+
+    Whatever the outcome other than waiting, the reply leaves the line.
+    """
+
+    try:
+        decision = _process_inbound_decision(inbound_id, provider=provider, resolver=resolver)
+    except AwaitingAIQuota:
+        raise
+    except Exception:
+        stop_waiting(inbound_id)
+        raise
+    stop_waiting(inbound_id)
+    return decision
+
+
+def _process_inbound_decision(
+    inbound_id: uuid.UUID | str,
+    *,
+    provider: LLMProvider | None,
+    resolver: MXResolver | None,
+) -> ReplyDecision | None:
     from apps.mailbox.models import InboundMessage
 
     inbound = InboundMessage.objects.select_related(
+        "connection",
         "contact__workspace",
         "contact__organization",
         "conversation",
@@ -685,6 +813,32 @@ def process_inbound_decision(
     existing = ReplyDecision.objects.filter(inbound=inbound).first()
     if existing is not None:
         return existing
+    provider_name, model_name, base_url, owner_id = _reply_connection(inbound)
+    prompt_runtime = runtime_prompt_configuration(owner_id)
+    _hand_off_replies_waiting_for_contact(
+        inbound,
+        configuration=configuration,
+        provider_name=provider_name,
+        model_name=model_name,
+    )
+    # The line: wait while the provider asks to, and never jump ahead of an earlier reply. The
+    # check comes before any lookup or call so a reply that waits costs nothing.
+    gate = connection_key(provider_name, base_url, model_name)
+    wait_hours = prompt_runtime.reply_wait_hours
+    wait_deadline = inbound.received_at + timedelta(hours=wait_hours)
+    now = timezone.now()
+    blocked_until = quota_blocked_until(gate, now=now)
+    if blocked_until is not None or older_reply_waiting(inbound):
+        if now >= wait_deadline:
+            return _quota_timeout_decision(
+                inbound=inbound,
+                configuration=configuration,
+                provider_name=provider_name,
+                model_name=model_name,
+                wait_hours=wait_hours,
+            )
+        start_waiting(inbound.pk, now=now)
+        raise AwaitingAIQuota(blocked_until or now + QUEUE_RETRY_DELAY)
     candidates = persist_email_candidates(inbound)
     candidates = assess_email_candidates(
         candidates,
@@ -692,22 +846,7 @@ def process_inbound_decision(
         contact_organization_id=contact.organization_id,
         resolver=resolver or DNSMXResolver(),
     )
-    root = inbound.related_outbound
-    campaign = root.campaign if root is not None else None
-    owner_id: int | None
-    if campaign is not None:
-        provider_name = campaign.llm_provider
-        model_name = campaign.llm_model
-        base_url = campaign.llm_base_url
-        owner_id = campaign.created_by_id
-    else:
-        integration = IntegrationConfiguration.objects.filter(workspace=contact.workspace).first()
-        owner_id = integration.owner_id if integration is not None else None
-        runtime = runtime_integration_configuration(owner_id)
-        provider_name = runtime.llm_provider
-        model_name = runtime.llm_model
-        base_url = runtime.llm_base_url()
-    prompt_runtime = runtime_prompt_configuration(owner_id)
+    quota_error: ProviderError | None = None
     try:
         refresh_contact_memory(contact.pk)
         context = build_bounded_reply_context(
@@ -730,12 +869,20 @@ def process_inbound_decision(
             policy_version=configuration.policy_version,
             writing_instructions=prompt_runtime.automatic_reply_prompt,
         )
-        result = selected_provider.decide_reply(request)
-        _validate_result_references(
-            result,
-            candidates=candidates,
-            fact_ids=frozenset(fact.revision_id for fact in context.facts),
-        )
+        try:
+            result = selected_provider.decide_reply(request)
+        except ProviderError as exc:
+            # Only the provider's own "wait" counts: a rejected request, a bad key or a
+            # malformed answer goes to a person right away, as before.
+            if not is_quota_wait(exc):
+                raise
+            quota_error = exc
+        else:
+            _validate_result_references(
+                result,
+                candidates=candidates,
+                fact_ids=frozenset(fact.revision_id for fact in context.facts),
+            )
     except (MandatoryContextOverflow, ProviderError, ValueError, ValidationError) as exc:
         return _failure_decision(
             inbound=inbound,
@@ -744,6 +891,19 @@ def process_inbound_decision(
             model_name=model_name,
             error=exc,
         )
+    if quota_error is not None:
+        retry_at = note_quota_wait(gate, quota_error)
+        if timezone.now() >= wait_deadline:
+            return _quota_timeout_decision(
+                inbound=inbound,
+                configuration=configuration,
+                provider_name=provider_name,
+                model_name=model_name,
+                wait_hours=wait_hours,
+            )
+        start_waiting(inbound.pk)
+        raise AwaitingAIQuota(retry_at) from quota_error
+    note_quota_ok(gate)
 
     policy_state, human_reason = _policy_result(
         result,

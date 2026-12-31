@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -10,16 +11,17 @@ from django.utils import timezone
 from apps.audit.models import BackgroundJob
 from apps.audit.services import finish_job, start_job
 from apps.campaigns.models import Campaign
+from apps.integrations.quota import quota_blocked_until
 from apps.prospects.email_validation import TransientMXError
 from apps.prospects.enrichment import enrich_prospect
 from apps.prospects.exceptions import ProspectPipelineInactive, StaleProspectAnalysis
-from apps.prospects.models import Prospect
+from apps.prospects.models import Prospect, ProspectRelevanceVerdict
 from apps.prospects.pipeline import (
     claim_prospect_pipeline,
     clear_prospect_pipeline_reservation,
     reserve_prospect_pipeline,
 )
-from apps.prospects.screening import screen_prospect_relevance
+from apps.prospects.screening import screen_prospect_relevance, screening_gate
 from apps.prospects.services import (
     discover_website_email,
     mark_fixed_campaign_prospect_ready,
@@ -107,6 +109,16 @@ def process_prospect_pipeline(
             enrich_prospect(prospect.pk)
         prospect.refresh_from_db()
         screened = screen_prospect_relevance(prospect.pk)
+        if screened.waiting:
+            # The business waits in line for the AI provider and keeps the campaign searching;
+            # the AI queue drain gives it its turn (`drain_screening_queue`).
+            finish_job(
+                job,
+                state=BackgroundJob.State.RETRY_WAIT,
+                error="La IA no tiene cupo ahora; el negocio espera su turno.",
+                next_retry_at=screened.retry_at,
+            )
+            return prospect.pipeline_state
         if screened.vetoed:
             prospect = skip_irrelevant_prospect(
                 prospect.pk,
@@ -173,3 +185,55 @@ def recover_prospect_pipeline() -> int:
         )
         scheduled += 1
     return scheduled
+
+
+def drain_screening_queue(*, stop_at: float, limit: int = 200) -> int:
+    """Give every business waiting for the audience filter its turn, oldest first.
+
+    A model that still asks to wait is skipped until the next drain, except for businesses that
+    already waited past the limit: those leave the line without a call and stay in the campaign
+    unreviewed. Returns how many businesses left the line.
+    """
+
+    from apps.configuration.services import runtime_prompt_configuration
+
+    rows = list(
+        ProspectRelevanceVerdict.objects.filter(
+            status=ProspectRelevanceVerdict.Status.WAITING,
+            prospect__campaign__state=Campaign.State.DISCOVERING,
+            prospect__pipeline_state=Prospect.PipelineState.ENRICHED,
+        )
+        .order_by("created_at")
+        .values_list("prospect_id", "prospect__campaign_id", "created_at")[:limit]
+    )
+    campaigns: dict[uuid.UUID, tuple[str | None, int]] = {}
+    blocked: set[str] = set()
+    seen: set[uuid.UUID] = set()
+    settled = 0
+    for prospect_id, campaign_id, waiting_since in rows:
+        if prospect_id in seen:
+            continue
+        seen.add(prospect_id)
+        if time.monotonic() >= stop_at:
+            break
+        if campaign_id not in campaigns:
+            campaign = Campaign.objects.get(pk=campaign_id)
+            wait_hours = runtime_prompt_configuration(campaign.created_by_id).relevance_wait_hours
+            campaigns[campaign_id] = (screening_gate(campaign), wait_hours)
+        gate, wait_hours = campaigns[campaign_id]
+        expired = timezone.now() >= waiting_since + timedelta(hours=wait_hours)
+        if not expired and gate is not None:
+            if gate in blocked or quota_blocked_until(gate) is not None:
+                blocked.add(gate)
+                continue
+        reservation = reserve_prospect_pipeline(
+            prospect_id, allowed_states=(Prospect.PipelineState.ENRICHED,)
+        )
+        if reservation is None:
+            continue
+        state = process_prospect_pipeline(str(prospect_id), reservation_token=reservation.token)
+        if state != Prospect.PipelineState.ENRICHED:
+            settled += 1
+        elif gate is not None and quota_blocked_until(gate) is not None:
+            blocked.add(gate)
+    return settled

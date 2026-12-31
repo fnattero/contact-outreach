@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError
@@ -26,6 +27,7 @@ from apps.api.permissions import (
 from apps.api.schema import SchemaAPIView
 from apps.campaigns.models import OutboundMessage
 from apps.campaigns.review import approve_message_for_delivery, edit_message_draft
+from apps.configuration.services import runtime_prompt_configuration
 from apps.dashboard.csv_export import csv_download
 from apps.dashboard.queries import outbound_queryset, outbound_workspace_filter, response_queryset
 from apps.integrations.contracts import ProviderError
@@ -82,7 +84,17 @@ def _page(
     }
 
 
-def _inbound_data(message: InboundMessage, *, include_body: bool = False) -> dict[str, object]:
+def _ai_wait_deadline(message: InboundMessage, reply_wait_hours: int) -> str | None:
+    """When a reply waiting for the AI provider goes to a person if it is still waiting."""
+
+    if message.ai_waiting_since is None:
+        return None
+    return (message.received_at + timedelta(hours=reply_wait_hours)).isoformat()
+
+
+def _inbound_data(
+    message: InboundMessage, *, reply_wait_hours: int, include_body: bool = False
+) -> dict[str, object]:
     data: dict[str, object] = {
         "id": str(message.pk),
         "external_at": message.external_at.isoformat(),
@@ -98,6 +110,7 @@ def _inbound_data(message: InboundMessage, *, include_body: bool = False) -> dic
             if message.related_outbound and message.related_outbound.campaign_id
             else None
         ),
+        "ai_wait_deadline": _ai_wait_deadline(message, reply_wait_hours),
     }
     if include_body:
         data["body_text"] = message.body_text
@@ -153,7 +166,13 @@ class InboundMessageListView(SchemaAPIView):
         if values.get("classification"):
             messages = messages.filter(classification=values["classification"])
         rows, meta = _page(messages, page=values["page"], page_size=values["page_size"])
-        return Response({"data": [_inbound_data(message) for message in rows], "meta": meta})
+        wait_hours = runtime_prompt_configuration(authenticated_user(request).pk).reply_wait_hours
+        return Response(
+            {
+                "data": [_inbound_data(message, reply_wait_hours=wait_hours) for message in rows],
+                "meta": meta,
+            }
+        )
 
 
 class InboundMessageExportView(SchemaAPIView):
@@ -226,7 +245,13 @@ class InboundMessageThreadView(SchemaAPIView):
         return Response(
             {
                 "data": {
-                    "inbound": _inbound_data(inbound, include_body=True),
+                    "inbound": _inbound_data(
+                        inbound,
+                        include_body=True,
+                        reply_wait_hours=runtime_prompt_configuration(
+                            authenticated_user(request).pk
+                        ).reply_wait_hours,
+                    ),
                     "timeline": timeline,
                 }
             }

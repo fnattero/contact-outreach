@@ -482,6 +482,9 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_RESULT_EXPIRES = 3600
 CELERY_TASK_SOFT_TIME_LIMIT = 30
 CELERY_TASK_TIME_LIMIT = 45
+# A task without a route goes to this queue. It must be one the general worker consumes
+# (`backend/supervisord.conf`): Celery's own default, "celery", is not.
+CELERY_TASK_DEFAULT_QUEUE = "default"
 CELERY_TASK_ROUTES = {
     "overture.*": {"queue": "maintenance"},
 }
@@ -490,6 +493,10 @@ CELERY_BEAT_SCHEDULE = {
     "discover-overture-releases": {
         "task": "overture.discover_releases",
         "schedule": 86_400.0,
+    },
+    "recover-overture-import-queue": {
+        "task": "overture.recover_import_queue",
+        "schedule": 300.0,
     },
     "recover-extraction-runs": {
         "task": "campaigns.recover_extraction_runs",
@@ -517,6 +524,10 @@ CELERY_BEAT_SCHEDULE = {
     },
     "recover-automatic-actions-and-alerts": {
         "task": "automation.recover_actions",
+        "schedule": 60.0,
+    },
+    "drain-ai-queue": {
+        "task": "automation.drain_ai_queue",
         "schedule": 60.0,
     },
     "dispatch-scheduled-contacts": {

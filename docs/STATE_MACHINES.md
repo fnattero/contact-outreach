@@ -46,9 +46,13 @@ Estados: `DISCOVERED`, `EMAIL_FOUND`, `ENRICHED`, `ANALYZED`, `SKIPPED_NO_EMAIL`
 
 | Desde | Hacia | Condición |
 | --- | --- | --- |
+| ENRICHED | ENRICHED | El proveedor del filtro está sin cupo: el prospecto espera su turno con un veredicto `WAITING` y la campaña no pasa a aprobación |
 | ENRICHED | SKIPPED_IRRELEVANT | El filtro de audiencia descartó el prospecto según el modo congelado de la campaña |
 | ENRICHED | QUEUED / SKIPPED_DUPLICATE | Elegibilidad, sin intervención del filtro |
 | SKIPPED_IRRELEVANT | ENRICHED | Una persona lo recupera; sólo con la campaña en `DISCOVERING` o `AWAITING_APPROVAL` |
+
+Veredicto del filtro: `WAITING -> VALID|ERROR`, nunca al revés. Una fila `WAITING` se reemplaza
+cuando el prospecto sale de la fila; `ERROR` por espera vencida conserva el prospecto.
 
 Un descarte limpia `error_stage` y `last_error`: la causa vive en el evento de auditoría y en la
 fila de veredicto. Tras un descarte siempre se vuelve a evaluar la aprobación de la campaña, para
@@ -169,6 +173,11 @@ Estados: `PENDING`, `SHADOW_RECORDED`, `NO_ACTION`, `AUTO_ELIGIBLE`, `AUTHORIZED
 | EXECUTING | HUMAN_REQUIRED | Fallo o ambigüedad requiere intervención |
 | PENDING/AUTO_ELIGIBLE/AUTHORIZED/EXECUTING | FAILED | Error persistido; sin reclamo de éxito |
 
+Antes de `PENDING` una respuesta puede esperar cupo del proveedor: `InboundMessage.ai_waiting_since`
+se fija sin crear `ReplyDecision`, y se limpia al decidir, al vencer (`FAILED` + HumanTask
+`AI_UNAVAILABLE`), cuando el contacto vuelve a escribir (`FAILED` + HumanTask
+`WROTE_AGAIN_WHILE_WAITING`) o cuando una persona ya contestó.
+
 Confianza >=0,90 es necesaria, nunca suficiente. IDs no incluidos o campos extra producen
 `HUMAN_REQUIRED/FAILED`, no fallback. El contexto válido incluye contexto global vigente y, para
 respuestas fundamentadas, facts puntuales activos seleccionados por embeddings; si llegan por
@@ -216,6 +225,11 @@ suspensión, contexto insuficiente o kill switch impiden autorización.
 `OvertureCoveragePartition`: `IMPORTING -> READY|FAILED`; una READY anterior sólo pasa a
 `SUPERSEDED` después de activar atómicamente la nueva de esa provincia. Releases no mezclan filas
 ejecutables de distintas versiones.
+
+`OvertureImportRequest`: `QUEUED -> RUNNING -> SUCCEEDED|FAILED`. Sólo pasa a `RUNNING` el pedido
+más viejo y sólo mientras se tiene el lock del catálogo, así que nunca hay dos cargas a la vez. Un
+`RUNNING` encontrado con el lock libre quedó huérfano (worker detenido) y pasa a `FAILED` con un
+motivo que invita a reintentar. Un `FAILED` no cambia; reintentar crea un pedido nuevo.
 
 `SearchRun`: `PENDING -> RUNNING -> SUCCEEDED|RETRY_WAIT|FAILED_PERMANENT|CANCELLED`.
 `BackgroundJob`: `PENDING -> RUNNING -> SUCCEEDED|RETRY_WAIT|FAILED|CANCELLED`. Recovery de

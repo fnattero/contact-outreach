@@ -63,7 +63,9 @@ token obtenido por OAuth sí se persiste cifrado con subclave de propósito. Pro
 respuestas y comunicación con Contactos. Además guarda instrucciones de redacción para respuestas
 automáticas y la configuración del filtro de audiencia (modo, default `LENIENT`, y criterio de
 hasta 1.200 caracteres, auditado por hash); esos textos orientan tono, estructura y criterio y no
-pueden modificar policy, datos permitidos ni reglas de búsqueda. Integration admite además un
+pueden modificar policy, datos permitidos ni reglas de búsqueda. `reply_wait_hours` (default 6) y
+`relevance_wait_hours` (default 24), ambos 1–72 con CheckConstraint, fijan cuánto espera una
+respuesta o un prospecto el cupo del proveedor de IA. Integration admite además un
 modelo propio para el filtro (`relevance_llm_model`) y una conexión propia opcional (`relevance_llm_provider`, `relevance_llm_base_url`, clave cifrada con su propio propósito). Root keys, barreras live e infraestructura no se guardan.
 
 ### WorkspaceMessageTemplateRevision
@@ -124,6 +126,17 @@ FK release y provincia: código/nombre, bbox, estado `IMPORTING|READY|FAILED|SUP
 boundary/import hashes, conteos, validaciones, source/license metadata y timestamps. Única por
 `(release, province_code, import_revision)` y a lo sumo una active READY por provincia. Una falla
 no desactiva otra partición READY.
+
+### OvertureReleaseCheck y OvertureImportRequest
+
+`OvertureReleaseCheck` registra cada chequeo diario del catálogo: releases publicados, el último, y
+el más nuevo que la app puede leer (`importable_release` y su versión de esquema), con el motivo si
+el último no se puede leer.
+
+`OvertureImportRequest` es un pedido de carga de una provincia: código/nombre, release, estado
+`QUEUED|RUNNING|SUCCEEDED|FAILED`, quién lo pidió, partición resultante, inicio/fin y un motivo de
+falla en palabras simples (nunca un traceback). A lo sumo un pedido `QUEUED` o `RUNNING` por
+provincia.
 
 ### OvertureDatasetZone
 
@@ -266,7 +279,8 @@ token version, sync timestamps/errors. Una conexión por Workspace; jamás contr
 Gmail/RFC IDs, thread, Conversation, linked outbound nullable, Organization/Contact directos,
 headers permitidos, From/To snapshots, subject, external/received dates, plain text, HTML
 sanitizado, authored text extraction, classification, human/auto/bounce flags, read and processing
-state/error. `related_outbound=NULL` sólo representa un mail nuevo desde un remitente que coincide
+state/error. `ai_waiting_since` nullable marca una respuesta que espera cupo del proveedor de IA
+(índice parcial por `received_at, created_at`). `related_outbound=NULL` sólo representa un mail nuevo desde un remitente que coincide
 con un EmailAddress válido de un Contacto existente. Gmail ID único por conexión; Message-ID único
 cuando existe. Persistencia precede a análisis.
 
@@ -330,7 +344,8 @@ el límite móvil por Conversation empieza a aplicar después de que Gmail crea 
 Durante expand/switch, Prospect y ProspectEmail conservan discovery/historia y se vinculan a
 Organization/Enrollment. `AIAnalysis` existente es read-only; campañas nuevas no crean análisis de
 relevancia numérica/copy. `ProspectRelevanceVerdict` guarda el veredicto del filtro de audiencia por
-prospecto (`prospect`, `input_hash`, `provider`, `model` únicos; estado `VALID|ERROR|SKIPPED`;
+prospecto (`prospect`, `input_hash`, `provider`, `model` únicos; estado `VALID|ERROR|SKIPPED|WAITING`,
+este último con índice parcial por `provider, model, created_at`;
 `verdict`, motivo de una línea, `vetoed`, tamaños y digests, nunca texto del prompt ni del sitio).
 Es un modelo aparte para que `AIAnalysis` siga siendo sólo lectura. `Prospect` guarda
 `relevance_override_at/by`: una persona conservó ese negocio y el filtro no lo vuelve a evaluar.

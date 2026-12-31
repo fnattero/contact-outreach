@@ -3,7 +3,9 @@
 The model answers whether a business fits the operator's written criteria. The mode frozen into
 the campaign decides, in plain Python, which answers remove a prospect. The filter can only
 remove a prospect: it never adds, ranks or reinstates one, and any provider failure keeps it.
-See `docs/ASSUMPTIONS.md` (A-060 to A-063).
+When the provider has no quota the business waits in line (`apps.automation.ai_queue`) instead,
+and only after waiting past the operator's limit does it stay without being reviewed.
+See `docs/ASSUMPTIONS.md` (A-060 to A-063, A-073).
 """
 
 from __future__ import annotations
@@ -13,14 +15,17 @@ import json
 import re
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.utils import timezone
 
+from apps.campaigns.models import Campaign
 from apps.configuration.integrations import redact_provider_error
 from apps.configuration.models import PromptConfiguration
+from apps.configuration.services import runtime_prompt_configuration
 from apps.contacts.services import enrollment_eligibility
 from apps.integrations.contracts import (
     AnalysisFact,
@@ -34,6 +39,13 @@ from apps.integrations.llm_inputs import (
     PROSPECT_SCREENING_SCHEMA_VERSION,
     prospect_screening_input_character_count,
 )
+from apps.integrations.quota import (
+    connection_key,
+    is_quota_wait,
+    note_quota_ok,
+    note_quota_wait,
+    quota_blocked_until,
+)
 from apps.prospects.models import Prospect, ProspectRelevanceVerdict, WebsiteSnapshot
 from apps.prospects.services import registrable_domain
 
@@ -43,6 +55,9 @@ Status = ProspectRelevanceVerdict.Status
 
 MAX_SCREENING_WEB_CHARACTERS = 1_200
 _ACTIVE_MODES = frozenset({Mode.OBSERVE, Mode.LENIENT, Mode.STRICT})
+# A business behind another one in line is looked at again on the next drain.
+QUEUE_RETRY_DELAY = timedelta(seconds=60)
+WAIT_EXPIRED_ERROR = "La IA no tuvo cupo a tiempo; el negocio se conservó sin revisar."
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +68,75 @@ class ScreeningOutcome:
     mode: str = Mode.OFF
     failed: bool = False
     cached: bool = False
+    # The business waits in line for the AI provider; nothing was decided yet.
+    waiting: bool = False
+    retry_at: datetime | None = None
+
+
+def screening_connection(campaign: Campaign) -> tuple[str, str, str, bool] | None:
+    """Provider, address and model the campaign froze for its filter, and whether the filter has
+    a connection of its own. None when the campaign has no filter configuration at all."""
+
+    config = campaign.prompt_snapshot.get("prospect_screening")
+    if not isinstance(config, dict):
+        return None
+    model = str(config.get("model") or campaign.llm_model)
+    # A campaign frozen before the filter had its own connection used the reply one.
+    own_connection = "provider" in config
+    provider_name = str(config.get("provider") or campaign.llm_provider)
+    base_url = str(config.get("base_url") or "") if own_connection else campaign.llm_base_url
+    return provider_name, base_url, model, own_connection
+
+
+def screening_gate(campaign: Campaign) -> str | None:
+    connection = screening_connection(campaign)
+    if connection is None:
+        return None
+    provider_name, base_url, model, _ = connection
+    return connection_key(provider_name, base_url, model)
+
+
+def _waiting_since(prospect: Prospect) -> datetime | None:
+    first = (
+        ProspectRelevanceVerdict.objects.filter(prospect=prospect, status=Status.WAITING)
+        .order_by("created_at")
+        .values_list("created_at", flat=True)
+        .first()
+    )
+    return first
+
+
+def _waiting_ahead(
+    prospect: Prospect, *, provider_name: str, model: str, since: datetime | None
+) -> bool:
+    """Whether a business that started waiting earlier, for the same model, is still in line."""
+
+    ahead = ProspectRelevanceVerdict.objects.filter(
+        status=Status.WAITING,
+        provider=provider_name,
+        model=model,
+        prospect__campaign__state=Campaign.State.DISCOVERING,
+        prospect__pipeline_state=Prospect.PipelineState.ENRICHED,
+    ).exclude(prospect=prospect)
+    if since is not None:
+        ahead = ahead.filter(created_at__lt=since)
+    return ahead.exists()
+
+
+def waiting_screening_summary(campaign: Campaign) -> tuple[int, datetime | None]:
+    """How many businesses of a campaign wait for the AI, and when the first one stops waiting."""
+
+    rows = ProspectRelevanceVerdict.objects.filter(
+        status=Status.WAITING,
+        prospect__campaign=campaign,
+        prospect__pipeline_state=Prospect.PipelineState.ENRICHED,
+    )
+    count = rows.values("prospect_id").distinct().count()
+    if count == 0:
+        return 0, None
+    first = rows.order_by("created_at").values_list("created_at", flat=True).first()
+    hours = runtime_prompt_configuration(campaign.created_by_id).relevance_wait_hours
+    return count, (first + timedelta(hours=hours)) if first is not None else None
 
 
 def veto_for(mode: str, verdict: str) -> bool:
@@ -138,6 +222,7 @@ def _record(
     values: dict[str, Any],
     key: dict[str, Any],
     mode: str,
+    retry_at: datetime | None = None,
 ) -> ScreeningOutcome:
     prospect = Prospect.objects.select_for_update().get(pk=prospect_id)
     if prospect.erased_at is not None:
@@ -155,6 +240,12 @@ def _record(
         **key,
         defaults={**values, "mode": mode, "vetoed": vetoed, "evaluated_at": timezone.now()},
     )
+    if row.status == Status.WAITING:
+        return ScreeningOutcome(vetoed=False, mode=mode, waiting=True, retry_at=retry_at)
+    # The business left the line: no older place in it may keep blocking the others.
+    ProspectRelevanceVerdict.objects.filter(prospect=prospect, status=Status.WAITING).exclude(
+        pk=row.pk
+    ).delete()
     return ScreeningOutcome(
         vetoed=vetoed,
         verdict=row.verdict,
@@ -174,8 +265,9 @@ def screen_prospect_relevance(
         return ScreeningOutcome(vetoed=False)
     campaign = prospect.campaign
     config = campaign.prompt_snapshot.get("prospect_screening")
+    connection = screening_connection(campaign)
     # A campaign frozen before the filter existed has no such key and is treated as OFF.
-    if not isinstance(config, dict):
+    if not isinstance(config, dict) or connection is None:
         return ScreeningOutcome(vetoed=False)
     mode = str(config.get("mode", Mode.OFF))
     if mode not in _ACTIVE_MODES:
@@ -185,11 +277,7 @@ def screen_prospect_relevance(
         return ScreeningOutcome(vetoed=False, mode=mode)
 
     criteria = str(config.get("criteria", ""))
-    model = str(config.get("model") or campaign.llm_model)
-    # A campaign frozen before the filter had its own connection used the reply one.
-    own_connection = "provider" in config
-    provider_name = str(config.get("provider") or campaign.llm_provider)
-    base_url = str(config.get("base_url") or "") if own_connection else campaign.llm_base_url
+    provider_name, base_url, model, own_connection = connection
     snapshot = prospect.web_snapshots.first()
     facts = build_screening_facts(prospect, snapshot)
     criteria_sha256 = str(
@@ -251,6 +339,54 @@ def screen_prospect_relevance(
         "criteria_sha256": criteria_sha256,
         "schema_version": PROSPECT_SCREENING_SCHEMA_VERSION,
     }
+    # The line: wait while the provider asks to, and never jump ahead of a business that started
+    # waiting earlier for the same model. Checked before the call, so waiting costs nothing.
+    gate = connection_key(provider_name, base_url, model)
+    wait_hours = runtime_prompt_configuration(campaign.created_by_id).relevance_wait_hours
+    since = _waiting_since(prospect)
+    previous = ProspectRelevanceVerdict.objects.filter(
+        prospect=prospect, status=Status.WAITING, **key
+    ).first()
+    previous_attempts = previous.attempts if previous is not None else 0
+    now = timezone.now()
+    wait_deadline = (since or now) + timedelta(hours=wait_hours)
+    blocked_until = quota_blocked_until(gate, now=now)
+    if blocked_until is not None or _waiting_ahead(
+        prospect, provider_name=provider_name, model=model, since=since
+    ):
+        if now >= wait_deadline:
+            return _record(
+                prospect_id=prospect.pk,
+                key=key,
+                mode=mode,
+                values={
+                    **common,
+                    "status": Status.ERROR,
+                    "verdict": "",
+                    "reason": "",
+                    "attempts": previous_attempts,
+                    "input_characters": characters,
+                    "request_manifest": manifest,
+                    "error": WAIT_EXPIRED_ERROR,
+                },
+            )
+        return _record(
+            prospect_id=prospect.pk,
+            key=key,
+            mode=mode,
+            retry_at=blocked_until or now + QUEUE_RETRY_DELAY,
+            values={
+                **common,
+                "status": Status.WAITING,
+                "verdict": "",
+                "reason": "",
+                "attempts": previous_attempts,
+                "input_characters": characters,
+                "request_manifest": manifest,
+                "error": previous.error if previous is not None else "",
+            },
+        )
+
     result: ProspectScreening | None = None
     error = ""
     # No transaction is open here: the provider call never holds a database lock.
@@ -272,9 +408,33 @@ def screen_prospect_relevance(
                 owner_id=campaign.created_by_id,
             )
         result = active.screen_prospect(request)
-    except (ProviderError, ValueError, ImproperlyConfigured) as exc:
+    except ProviderError as exc:
+        error = redact_provider_error(exc, owner_id=campaign.created_by_id)
+        if is_quota_wait(exc):
+            retry_at = note_quota_wait(gate, exc)
+            if timezone.now() < wait_deadline:
+                return _record(
+                    prospect_id=prospect.pk,
+                    key=key,
+                    mode=mode,
+                    retry_at=retry_at,
+                    values={
+                        **common,
+                        "status": Status.WAITING,
+                        "verdict": "",
+                        "reason": "",
+                        "attempts": previous_attempts + 1,
+                        "input_characters": characters,
+                        "request_manifest": manifest,
+                        "error": error,
+                    },
+                )
+            error = WAIT_EXPIRED_ERROR
+    except (ValueError, ImproperlyConfigured) as exc:
         # Fail open: a technical problem never discards a business.
         error = redact_provider_error(exc, owner_id=campaign.created_by_id)
+    else:
+        note_quota_ok(gate)
     if result is None:
         return _record(
             prospect_id=prospect.pk,
@@ -285,7 +445,7 @@ def screen_prospect_relevance(
                 "status": Status.ERROR,
                 "verdict": "",
                 "reason": "",
-                "attempts": 1,
+                "attempts": previous_attempts + 1,
                 "input_characters": characters,
                 "request_manifest": manifest,
                 "error": error,
@@ -300,7 +460,7 @@ def screen_prospect_relevance(
             "status": Status.VALID,
             "verdict": result.verdict,
             "reason": result.reason,
-            "attempts": 1,
+            "attempts": previous_attempts + 1,
             "input_characters": characters,
             "request_manifest": manifest,
             "error": "",

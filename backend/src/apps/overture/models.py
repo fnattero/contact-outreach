@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 from typing import Any
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models, router, transaction
 from django.db.models import Q
@@ -719,6 +720,9 @@ class OvertureReleaseCheck(ImmutableCatalogModel):
     catalog_url = models.CharField(max_length=500)
     releases = models.JSONField(default=list)
     latest_release = models.CharField(max_length=40, blank=True)
+    # Newest listed release whose catalog declares a schema the importer reads.
+    importable_release = models.CharField(max_length=40, blank=True)
+    importable_schema_version = models.CharField(max_length=80, blank=True)
     manifest_sha256 = models.CharField(max_length=64, blank=True)
     error = models.CharField(max_length=500, blank=True)
 
@@ -727,3 +731,54 @@ class OvertureReleaseCheck(ImmutableCatalogModel):
 
     def __str__(self) -> str:
         return self.latest_release or self.status
+
+
+class OvertureImportRequest(TimestampedUUIDModel):
+    """One requested province load, run in arrival order by the maintenance worker."""
+
+    class Status(models.TextChoices):
+        QUEUED = "QUEUED", "En fila"
+        RUNNING = "RUNNING", "Cargando"
+        SUCCEEDED = "SUCCEEDED", "Cargada"
+        FAILED = "FAILED", "Falló"
+
+    province_code = models.CharField(max_length=10)
+    province_name = models.CharField(max_length=200)
+    release_id = models.CharField(max_length=40)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="overture_import_requests",
+    )
+    partition = models.ForeignKey(
+        OvertureCoveragePartition,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="import_requests",
+    )
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    # Plain-language reason shown to the operator; never a traceback or provider payload.
+    error = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        ordering = ("created_at",)
+        indexes = [models.Index(fields=("status", "created_at"))]
+        constraints = [
+            models.UniqueConstraint(
+                fields=("province_code",),
+                condition=Q(status__in=("QUEUED", "RUNNING")),
+                name="overture_import_one_open_per_province",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=("QUEUED", "RUNNING", "SUCCEEDED", "FAILED")),
+                name="overture_import_status_valid",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.province_name} ({self.status})"

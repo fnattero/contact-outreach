@@ -6,6 +6,7 @@ from celery import shared_task
 
 from apps.audit.models import BackgroundJob
 from apps.audit.services import finish_job, start_job
+from apps.automation.ai_queue import WAITING_RESULT, AwaitingAIQuota
 from apps.campaigns.delivery import (
     complete_drained_campaigns,
     deliver_message,
@@ -108,6 +109,15 @@ def process_inbound_reply_task(inbound_id: str) -> str:
     )
     try:
         classification = process_inbound_reply(inbound_id)
+    except AwaitingAIQuota as wait:
+        # Not a failure: the reply waits in line and the AI queue drain gives it its turn.
+        finish_job(
+            job,
+            state=BackgroundJob.State.RETRY_WAIT,
+            error="La IA no tiene cupo ahora; la respuesta espera su turno.",
+            next_retry_at=wait.retry_at,
+        )
+        return WAITING_RESULT
     except Exception as exc:
         finish_job(job, state=BackgroundJob.State.FAILED, error=exc)
         raise

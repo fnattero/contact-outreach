@@ -424,13 +424,14 @@ def _resolve_draft_coverages(
         missing_names = [province_names[code] for code in missing_codes]
         noun = "los datos de" if len(missing_names) == 1 else "datos de"
         raise ValidationError(
-            f"Faltan {noun} {_human_join(missing_names)}. Actualizalos desde Datos de búsqueda."
+            f"Faltan {noun} {_human_join(missing_names)}. "
+            "Cargalos desde Avanzado → Zonas con datos."
         )
     release_ids = {partition.release_id for partition in partitions.values()}
     if len(release_ids) != 1:
         raise ValidationError(
             "Las provincias seleccionadas usan versiones distintas. "
-            "Actualizalas desde Datos de búsqueda antes de iniciar."
+            "Actualizalas desde Avanzado → Zonas con datos antes de iniciar."
         )
 
     by_zone: dict[object, OvertureCoveragePartition] = {}
@@ -447,7 +448,7 @@ def _resolve_draft_coverages(
         if not exact_zone_exists:
             raise ValidationError(
                 f"Los datos de {zone.province_name} no incluyen la revisión actual de "
-                f"{zone.name}. Actualizalos desde Datos de búsqueda."
+                f"{zone.name}. Cargalos desde Avanzado → Zonas con datos."
             )
         by_zone[zone.pk] = partition
     return by_zone

@@ -45,6 +45,9 @@ function filter(overrides: Partial<RelevanceFilter> = {}): RelevanceFilter {
     default_criteria: "Texto sugerido de ejemplo.",
     criteria_limit: 1200,
     revision: 1,
+    wait_hours: 24,
+    wait_hours_min: 1,
+    wait_hours_max: 72,
     ...overrides,
   };
 }
@@ -94,7 +97,7 @@ describe("audience filter settings page", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Guardar" }));
 
     await waitFor(() =>
-      expect(updateRelevanceFilter).toHaveBeenCalledWith("OBSERVE", "Nos sirven los talleres de motores."),
+      expect(updateRelevanceFilter).toHaveBeenCalledWith("OBSERVE", "Nos sirven los talleres de motores.", 24),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -115,8 +118,17 @@ describe("audience filter settings page", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Activar estricto" }));
 
     await waitFor(() =>
-      expect(updateRelevanceFilter).toHaveBeenCalledWith("STRICT", "Nos sirven los talleres de motores."),
+      expect(updateRelevanceFilter).toHaveBeenCalledWith("STRICT", "Nos sirven los talleres de motores.", 24),
     );
+  });
+
+  it("explains what happens without AI quota and shows how long businesses may wait", async () => {
+    inApp(createElement(RelevanceSettingsPage));
+
+    expect(await screen.findByText("Si la IA se queda sin cupo")).toBeInTheDocument();
+    expect(screen.getByText(/esperan su turno y se revisan solos/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/entran a la campaña sin filtrar después de/)).toBeInTheDocument();
+    expect(screen.getByText(/Ahora: 1 día\./)).toBeInTheDocument();
   });
 
   it("warns that nothing is judged for real while no AI provider is connected", async () => {

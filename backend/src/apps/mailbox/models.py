@@ -157,12 +157,19 @@ class InboundMessage(TimestampedUUIDModel):
     is_human = models.BooleanField(default=True)
     is_read = models.BooleanField(default=False)
     classification_error = models.TextField(blank=True)
+    # Set while the reply analysis waits in line for the AI provider's quota.
+    ai_waiting_since = models.DateTimeField(blank=True, null=True)
 
     class Meta:
         ordering = ("-external_at", "-created_at")
         indexes = [
             models.Index(fields=("gmail_thread_id", "external_at")),
             models.Index(fields=("classification", "-external_at")),
+            models.Index(
+                fields=("received_at", "created_at"),
+                condition=models.Q(ai_waiting_since__isnull=False),
+                name="inbound_waiting_for_ai",
+            ),
         ]
         constraints = [
             models.UniqueConstraint(

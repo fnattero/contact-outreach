@@ -124,8 +124,15 @@ El importador oficial ejecuta una lectura acotada al bbox de una provincia y lue
 exactamente por polígonos de distrito. Nunca realiza una lectura gigante para provincias lejanas.
 El snapshot activo actual se migra como cobertura CABA; cualquier cobertura legacy inesperada se
 preserva como histórica. Si falta cobertura READY, la campaña falla antes de descubrir con una
-explicación accionable, por ejemplo: “Faltan los datos de Mendoza. Actualizalos desde Datos de
-búsqueda.”
+explicación accionable, por ejemplo: “Faltan los datos de Mendoza. Cargalos desde Avanzado → Zonas
+con datos.”
+
+En **Zonas con datos** el operador pide cargar una provincia o, con un solo botón, todas las que no
+tienen datos o cuya carga falló. Cada pedido queda registrado (`OvertureImportRequest`) y las
+provincias se cargan de a una en orden de llegada; la pantalla muestra el puesto en la fila, el
+avance y, si una carga falla, el motivo en palabras simples, sin borrar los datos que ya había. Un
+release nuevo no requiere cambiar código: se acepta si declara una versión de esquema cuyo número
+mayor el importador sabe leer, y la lectura sigue validando el esquema Arrow y cada fila.
 
 ### FR-05 Descubrimiento y elegibilidad de audiencia
 
@@ -140,13 +147,16 @@ invoca al LLM para redactar: el camino de análisis y redacción sigue eliminado
 inicial es fijo y aprobado por una persona.
 
 El descubrimiento sí aplica un **filtro de audiencia por IA, acotado y sólo veto**: a lo sumo una
-llamada por prospecto, con entrada limitada, que responde `FIT`, `UNCLEAR` o `UNFIT` junto con un
+llamada respondida por prospecto, con entrada limitada, que responde `FIT`, `UNCLEAR` o `UNFIT` junto con un
 motivo de una línea. El modo del espacio de trabajo —`OFF`, `OBSERVE`, `LENIENT` (default) o
 `STRICT`, mostrados como Desactivado, Sólo marcar, Prudente y Estricto— decide en código
 determinista qué veredicto descarta; el modelo nunca decide la sensibilidad. El texto del criterio,
 escrito por un admin con sus propias palabras, indica cómo juzgar los casos dudosos pero no puede
 cambiar el formato ni el significado de los veredictos. El filtro nunca agrega, ordena ni
-reinstala un prospecto y una falla del proveedor conserva el prospecto. La campaña congela modo y
+reinstala un prospecto y una falla del proveedor conserva el prospecto. Si el proveedor está sin
+cupo o caído un momento, el prospecto espera su turno en `ENRICHED`, la campaña sigue en
+`DISCOVERING` y se revisa solo cuando vuelve el cupo, primero los más viejos; pasado el límite
+configurable (default 24 h, 1–72 h) entra sin revisar, como ante cualquier falla. La campaña congela modo y
 criterio al iniciar; una campaña anterior al filtro se trata como `OFF`. Una persona puede
 recuperar un negocio descartado mientras la campaña busca o espera aprobación, y esa decisión es
 permanente para ese negocio. Ver A-060 a A-063 en `docs/ASSUMPTIONS.md`.
@@ -331,7 +341,11 @@ deterministas.
 
 Siempre requieren persona: reuniones/fechas, precios/cotizaciones, negociación, quejas,
 legal/privacidad, consejo técnico no soportado, intenciones múltiples, candidatos ambiguos,
-conflicto de organización, contexto insuficiente o fallo de proveedor/schema. Una `HumanTask`
+conflicto de organización, contexto insuficiente o fallo de proveedor/schema. La falta de cupo o
+una caída breve del proveedor no es un fallo: la respuesta espera su turno (ver A-073 a A-076) y
+pasa a una persona con motivo `AI_UNAVAILABLE` si no se pudo analizar dentro del límite
+configurable (default 6 h desde que llegó, 1–72 h), o con `WROTE_AGAIN_WHILE_WAITING` si el contacto
+vuelve a escribir mientras espera. Una `HumanTask`
 suspende automatización de la Conversation hasta que un admin resuelva o descarte; vendedores sólo
 leen.
 
@@ -381,7 +395,9 @@ siete. El modo default es `REVIEW_BEFORE_SEND`; `AUTOMATIC` sigue bloqueado por 
 
 El scheduler deriva el próximo vencimiento por aprobación desde el tema global, historial y snooze. El
 LLM propone contenido con el mismo contexto acotado y hechos aprobados para el tema aprobado. El
-vencimiento crea borrador para revisión, mensaje autorizado en hilo nuevo o tarea humana. Nunca envía
+vencimiento crea borrador para revisión, mensaje autorizado en hilo nuevo o tarea humana. Sin cupo
+del proveedor, o mientras haya respuestas esperando a la IA, el intento queda `DUE` y cede el turno;
+pasado el mismo límite que las respuestas abre una tarea humana `AI_UNAVAILABLE`. Nunca envía
 con Contacto/email restringido, tarea abierta, automatización suspendida, contexto insuficiente o kill
 switch de relaciones activo. Una interacción humana mueve el próximo
 contacto al menos una cadencia; un envío confirmado calcula desde `sent_at`. No es recordatorio de

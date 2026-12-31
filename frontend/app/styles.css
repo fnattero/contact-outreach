@@ -1562,6 +1562,10 @@ div.campaign-choice-group > label {
   line-height: 18px;
 }
 
+.campaign-audience-wait {
+  margin-top: 16px;
+}
+
 .campaign-revision {
   display: flex;
   align-items: flex-start;
@@ -1722,6 +1726,12 @@ div.campaign-choice-group > label {
 
 .response-marker--review {
   color: var(--warning);
+}
+
+.conversation-notice {
+  margin: 0;
+  padding: 16px 24px 0;
+  color: var(--ink-secondary);
 }
 
 .responses-inbox__conversation {

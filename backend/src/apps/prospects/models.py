@@ -237,6 +237,7 @@ class ProspectRelevanceVerdict(TimestampedUUIDModel):
         VALID = "VALID", "Válido"
         ERROR = "ERROR", "Error"
         SKIPPED = "SKIPPED", "Omitido"
+        WAITING = "WAITING", "Esperando cupo de la IA"
 
     prospect = models.ForeignKey(
         Prospect, on_delete=models.PROTECT, related_name="relevance_verdicts"
@@ -260,7 +261,14 @@ class ProspectRelevanceVerdict(TimestampedUUIDModel):
 
     class Meta:
         ordering = ("-evaluated_at",)
-        indexes = [models.Index(fields=("prospect", "-evaluated_at"))]
+        indexes = [
+            models.Index(fields=("prospect", "-evaluated_at")),
+            models.Index(
+                fields=("provider", "model", "created_at"),
+                condition=Q(status="WAITING"),
+                name="relevance_waiting_for_ai",
+            ),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=("prospect", "input_hash", "provider", "model"),
