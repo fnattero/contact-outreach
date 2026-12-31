@@ -122,8 +122,8 @@ el filtro y la comunicación programada esperan su turno (INTEGRATIONS §4.7). B
 IA" y la hora en que pasa a una persona; en el detalle de campaña, cuántos negocios esperan el filtro;
 en Jobs, filas `RETRY_WAIT` con próximo intento. El freno vive en Redis: borrarlo
 (claves `*:ai-quota-gate:*`) sólo provoca un intento más, nunca saltea la fila ni un plazo. Los plazos se
-cambian en Respuestas automáticas → Cómo escribe y en Audiencia → Filtro, sin deploy. Groq gratis
-renueva su cupo diario de a poco (un pedido cada ~15 minutos por modelo), así que la fila avanza sola.
+cambian en Respuestas automáticas → Cómo escribe y en Audiencia → Filtro, sin deploy. Los planes que
+renuevan su cupo diario de a poco dejan pasar algún pedido cada pocos minutos, así que la fila avanza sola.
 
 Toda tarea Celery sin ruta explícita va a la cola `default` (`CELERY_TASK_DEFAULT_QUEUE`), que el
 worker general consume; un test compara las rutas con las colas de `supervisord.conf`. Si un deploy
