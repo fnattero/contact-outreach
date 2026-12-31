@@ -599,12 +599,20 @@ def _prepare_zones(definitions: Iterable[ZoneDefinition]) -> tuple[_PreparedZone
     return tuple(prepared)
 
 
+def _zone_manifest_hash(manifest: list[dict[str, str]]) -> str:
+    # The manifest is built here from the configured zones (at most MAX_ZONES), not read from
+    # Overture, so the per-place size limits of ``_json_safe`` do not apply: a province such as
+    # Buenos Aires has more than a hundred districts.
+    encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _boundary_manifest_hash(zones: tuple[_PreparedZone, ...]) -> str:
     manifest = [
         {"code": zone.code, "boundary_hash": zone.geometry.sha256}
         for zone in sorted(zones, key=lambda item: item.code)
     ]
-    return _canonical_hash(manifest)
+    return _zone_manifest_hash(manifest)
 
 
 def _combined_bbox(zones: tuple[_PreparedZone, ...]) -> BBox:
@@ -1012,7 +1020,7 @@ def _validate_snapshot_for_activation(snapshot: OvertureDatasetSnapshot) -> None
         ):
             raise _activation_error("el bbox de una frontera no coincide")
         manifest.append({"code": zone.code, "boundary_hash": zone.boundary_hash})
-    if _canonical_hash(manifest) != snapshot.boundary_manifest_sha256:
+    if _zone_manifest_hash(manifest) != snapshot.boundary_manifest_sha256:
         raise _activation_error("el manifest de fronteras no coincide")
 
     links = snapshot.place_zone_links

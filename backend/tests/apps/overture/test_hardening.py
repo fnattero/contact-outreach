@@ -787,3 +787,42 @@ def test_many_malformed_places_stop_the_load_as_a_format_change() -> None:
         _import("2026-07-22.0", _Reader(rows))
 
     assert OvertureDatasetSnapshot.objects.get().status == OvertureDatasetSnapshot.Status.FAILED
+
+
+@pytest.mark.django_db
+def test_a_province_with_more_than_a_hundred_districts_imports() -> None:
+    """Buenos Aires has 135 partidos; the zone manifest is not limited like a place payload."""
+
+    zones = [
+        ZoneDefinition(
+            code=f"d{index:03d}",
+            name=f"Distrito {index}",
+            geometry={
+                "type": "Polygon",
+                "coordinates": [
+                    [[index, 0], [index + 1, 0], [index + 1, 1], [index, 1], [index, 0]]
+                ],
+            },
+            source="fixture",
+            source_version="1",
+        )
+        for index in range(135)
+    ]
+    row = _row("inside-district-5")
+    row["geometry"] = {"type": "Point", "coordinates": [5.5, 0.5]}
+    descriptor = _descriptor("2026-07-22.0")
+
+    snapshot = import_snapshot(
+        descriptor=descriptor,
+        zones=zones,
+        reader=_Reader([row]),
+        schema_version=descriptor.schema_version,
+        taxonomy_version=descriptor.taxonomy_version,
+        importer_version="test-importer",
+        mapping_version="test-mapping",
+        boundary_version="test-boundary",
+    )
+
+    assert snapshot.status == OvertureDatasetSnapshot.Status.READY
+    assert snapshot.zone_count == 135
+    assert snapshot.place_count == 1
