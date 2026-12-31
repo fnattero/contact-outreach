@@ -11,12 +11,13 @@ import {
   can,
   getOvertureStatus,
   problemMessage,
+  syncAllOverture,
   syncOverture,
   type OvertureStatus,
   type Problem,
   type ProvinceCoverage,
 } from "@/lib/api";
-import { PROVINCE_STATES, provinceAction, withQueued } from "./province-helpers";
+import { hasWorkInProgress, PROVINCE_STATES, provinceAction, provinceDetail, provincesToLoad } from "./province-helpers";
 
 const dateFormatter = new Intl.DateTimeFormat("es-AR", { dateStyle: "medium", timeZone: "America/Argentina/Buenos_Aires" });
 const POLL_MS = 15_000;
@@ -27,8 +28,8 @@ export default function OvertureSettingsPage() {
   const [status, setStatus] = useState<OvertureStatus | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
-  const [queued, setQueued] = useState<ReadonlySet<string>>(new Set());
   const [target, setTarget] = useState<ProvinceCoverage | null>(null);
+  const [confirmAll, setConfirmAll] = useState(false);
   const [starting, setStarting] = useState(false);
 
   const load = useCallback(() => {
@@ -36,11 +37,6 @@ export default function OvertureSettingsPage() {
       .then((next) => {
         setStatus(next);
         setError(null);
-        // Once the server reports a province, it no longer needs the local "queued" mark.
-        setQueued((current) => {
-          const pending = new Set([...current].filter((code) => next.provinces.find((item) => item.code === code)?.state === "MISSING"));
-          return pending.size === current.size ? current : pending;
-        });
       })
       .catch(setError)
       .finally(() => setLoading(false));
@@ -50,29 +46,29 @@ export default function OvertureSettingsPage() {
     if (allowed) load();
   }, [allowed, load]);
 
-  const provinces = status ? withQueued(status.provinces, queued) : [];
-  const anyLoading = provinces.some((province) => province.state === "IMPORTING");
+  const provinces = status?.provinces ?? [];
+  const working = hasWorkInProgress(provinces);
 
-  // While something loads, check again from time to time so the list follows the progress.
+  // While something waits or loads, check again from time to time so the list follows it.
   useEffect(() => {
-    if (!allowed || !anyLoading) return;
+    if (!allowed || !working) return;
     const timer = window.setInterval(load, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [allowed, anyLoading, load]);
+  }, [allowed, working, load]);
 
-  async function start() {
-    if (!target) return;
+  async function queue(action: () => Promise<unknown>) {
     setStarting(true);
     setError(null);
     try {
-      await syncOverture(target.code);
-      setQueued((current) => new Set(current).add(target.code));
-      setTarget(null);
+      await action();
     } catch (problem) {
       setError(problem);
-      setTarget(null);
     } finally {
       setStarting(false);
+      setTarget(null);
+      setConfirmAll(false);
+      // The server is the one that knows what is waiting, loading or failed.
+      load();
     }
   }
 
@@ -83,12 +79,23 @@ export default function OvertureSettingsPage() {
 
   const hasVerifiedVersion = status.latest_verified_release !== null;
   const ready = provinces.filter((province) => province.state === "READY").length;
+  const pending = provincesToLoad(provinces);
+  const loadAllBlocked = !hasVerifiedVersion
+    ? "Todavía no hay una versión de datos que la app pueda cargar. La busca sola una vez por día."
+    : pending.length === 0
+      ? "Todas las provincias ya tienen datos o están en la fila."
+      : null;
 
   return (
     <Flex vertical gap="large">
       <PageHeader
         title="Zonas con datos"
-        description="Para buscar negocios en una provincia hay que cargar antes sus datos. Acá ves cuáles ya están y cargás las que falten."
+        description="Para buscar negocios en una provincia, la app guarda antes una copia de los negocios de esa provincia que publica Overture. Acá ves cuáles ya están y cargás las que falten."
+        primaryAction={
+          <DisabledReason disabled={loadAllBlocked !== null} reason={loadAllBlocked ?? ""}>
+            <Button type="primary" onClick={() => setConfirmAll(true)}>Cargar todas las provincias</Button>
+          </DisabledReason>
+        }
       />
       {error ? <Alert type="error" showIcon message={problemMessage(error as Problem)} /> : null}
       {!hasVerifiedVersion ? (
@@ -96,7 +103,7 @@ export default function OvertureSettingsPage() {
           type="info"
           showIcon
           message="Todavía no hay una versión de datos para cargar"
-          description="La app revisa sola, cada tanto, si hay datos nuevos. Cuando encuentre una versión verificada vas a poder cargar provincias desde acá."
+          description="La app revisa sola una vez por día si Overture publicó datos que pueda leer. Cuando encuentre una versión vas a poder cargar provincias desde acá."
         />
       ) : null}
       <Card title={`Provincias (${ready} de ${provinces.length} con datos)`}>
@@ -111,12 +118,15 @@ export default function OvertureSettingsPage() {
               {
                 title: "Estado",
                 dataIndex: "state",
-                render: (state: ProvinceCoverage["state"], row) => (
-                  <>
-                    <StatusBadge label={PROVINCE_STATES[state].label} level={PROVINCE_STATES[state].level} />
-                    {state === "FAILED" && row.error ? <p className="muted">{row.error}</p> : null}
-                  </>
-                ),
+                render: (state: ProvinceCoverage["state"], row) => {
+                  const detail = provinceDetail(row);
+                  return (
+                    <>
+                      <StatusBadge label={PROVINCE_STATES[state].label} level={PROVINCE_STATES[state].level} />
+                      {detail ? <p className="muted">{detail}</p> : null}
+                    </>
+                  );
+                },
               },
               {
                 title: "Negocios",
@@ -133,7 +143,7 @@ export default function OvertureSettingsPage() {
               {
                 title: "",
                 render: (_: unknown, row) => {
-                  const action = provinceAction(row.state, { hasVerifiedVersion, anotherLoading: anyLoading });
+                  const action = provinceAction(row.state, { hasVerifiedVersion });
                   return (
                     <DisabledReason disabled={action.blockedReason !== null} reason={action.blockedReason ?? ""}>
                       <Button size="small" onClick={() => setTarget(row)}>{action.label}</Button>
@@ -161,24 +171,36 @@ export default function OvertureSettingsPage() {
         <details className="integration-technical">
           <summary>Mostrar identificadores y controles de importación</summary>
           <dl>
-            <dt>Versión verificada</dt><dd>{status.latest_verified_release ?? "Ninguna"}</dd>
+            <dt>Versión que se carga</dt><dd>{status.latest_verified_release ?? "Ninguna"}</dd>
             <dt>Snapshot activo</dt><dd>{status.active_snapshot_id ?? "Ninguno"}</dd>
             <dt>Último snapshot</dt><dd>{status.latest_snapshot_id ?? "Ninguno"}</dd>
-            {status.release_checks.map((check, index) => <div key={`${check.latest_release}-${index}`}><dt>Control de versión</dt><dd>{check.status} · {check.latest_release} · {check.created_at}</dd></div>)}
+            {status.release_checks.map((check, index) => <div key={`${check.latest_release}-${index}`}><dt>Control de versión</dt><dd>{check.status} · última publicada {check.latest_release || "—"} · cargable {check.importable_release || "ninguna"} · {check.created_at}{check.error ? ` · ${check.error}` : ""}</dd></div>)}
           </dl>
         </details>
       </Card>
       <Modal
         open={target !== null}
         title={target ? `Cargar los datos de ${target.name}` : ""}
-        okText="Cargar"
+        okText="Poner en la fila"
         cancelText="Cancelar"
         confirmLoading={starting}
-        onOk={() => void start()}
+        onOk={() => target && void queue(() => syncOverture(target.code))}
         onCancel={() => setTarget(null)}
       >
-        <p>Se descargan y procesan los negocios de la provincia. Puede tardar varios minutos.</p>
-        <p>Mientras tanto podés seguir usando la app. Se carga una provincia por vez.</p>
+        <p>La app descarga de Overture los negocios de la provincia y los guarda. Puede tardar desde unos minutos hasta más de una hora en las provincias grandes.</p>
+        <p>Las provincias se cargan de a una, en el orden en que las pediste. Mientras tanto podés seguir usando la app.</p>
+      </Modal>
+      <Modal
+        open={confirmAll}
+        title="Cargar todas las provincias"
+        okText={`Poner ${pending.length} en la fila`}
+        cancelText="Cancelar"
+        confirmLoading={starting}
+        onOk={() => void queue(syncAllOverture)}
+        onCancel={() => setConfirmAll(false)}
+      >
+        <p>Se ponen en la fila las {pending.length} provincias que todavía no tienen datos o cuya carga falló. Las que ya tienen datos no se tocan.</p>
+        <p>Se cargan de a una y en total puede tardar varias horas. Podés seguir usando la app; si alguna falla, vas a ver el motivo acá y podés reintentarla.</p>
       </Modal>
     </Flex>
   );

@@ -497,22 +497,27 @@ export type OvertureAttribution = {
 export type ProvinceCoverage = {
   code: string;
   name: string;
-  state: "READY" | "IMPORTING" | "FAILED" | "MISSING";
+  state: "READY" | "QUEUED" | "IMPORTING" | "FAILED" | "MISSING";
   place_count: number;
   release_id: string | null;
   updated_at: string | null;
+  /** Why the last load failed, in plain words; also set over older data when an update failed. */
   error: string;
+  /** Place in the loading line, from 1, while the province waits its turn. */
+  queue_position: number | null;
+  /** Places read so far while the province is loading. */
+  streamed_count: number;
 };
 
 export type OvertureStatus = {
   provinces: ProvinceCoverage[];
-  /** The newest data version the maintenance check verified; null until one exists. */
+  /** The newest data version the daily check confirmed the app can load; null until one exists. */
   latest_verified_release: string | null;
   latest_snapshot_id: string | null;
   active_snapshot_id: string | null;
   /** Overture's terms require this to stay visible; null until a snapshot is active. */
   attribution: OvertureAttribution | null;
-  release_checks: Array<{ status: string; latest_release: string; created_at: string }>;
+  release_checks: Array<{ status: string; latest_release: string; importable_release: string; error: string; created_at: string }>;
   partitions: Array<{
     id: string;
     release_id: string;
@@ -1190,10 +1195,21 @@ export function getAuditEvents(): Promise<ApiPage<AuditEvent[]>> {
   >;
 }
 
-export function syncOverture(provinceCode: string): Promise<{ status: string; celery_task_id: string; province_code: string }> {
-  return request<{ status: string; celery_task_id: string; province_code: string }>("/api/v1/overture/sync/", {
+export type OvertureQueueResult = { status: string; queued: string[]; already_open: string[] };
+
+/** Put one province in the loading line. */
+export function syncOverture(provinceCode: string): Promise<OvertureQueueResult> {
+  return request<OvertureQueueResult>("/api/v1/overture/sync/", {
     method: "POST",
     body: JSON.stringify({ province_code: provinceCode }),
+  });
+}
+
+/** Put every province without data (or whose load failed) in the loading line. */
+export function syncAllOverture(): Promise<OvertureQueueResult> {
+  return request<OvertureQueueResult>("/api/v1/overture/sync/", {
+    method: "POST",
+    body: JSON.stringify({ all: true }),
   });
 }
 
