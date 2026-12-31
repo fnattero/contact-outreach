@@ -1562,6 +1562,10 @@ div.campaign-choice-group > label {
   line-height: 18px;
 }
 
+.campaign-audience-wait {
+  margin-top: 16px;
+}
+
 .campaign-revision {
   display: flex;
   align-items: flex-start;

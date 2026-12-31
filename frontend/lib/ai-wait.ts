@@ -17,15 +17,17 @@ export function waitHoursOptions(min: number, max: number, current: number): Arr
   return [...values].sort((a, b) => a - b).map((value) => ({ value, label: waitHoursLabel(value) }));
 }
 
-const deadlineFormatter = new Intl.DateTimeFormat("es-AR", {
-  weekday: "short",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-  timeZone: "America/Argentina/Buenos_Aires",
-});
+const ZONE = "America/Argentina/Buenos_Aires";
+const timeFormatter = new Intl.DateTimeFormat("es-AR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: ZONE });
+const dayFormatter = new Intl.DateTimeFormat("en-CA", { timeZone: ZONE });
+const weekdayFormatter = new Intl.DateTimeFormat("es-AR", { weekday: "long", timeZone: ZONE });
 
-/** "mié, 14:30", in Buenos Aires time. */
-export function formatWaitDeadline(value: string): string {
-  return deadlineFormatter.format(new Date(value));
+/** "hoy a las 16:30", "mañana a las 03:37" or "el jueves a las 03:37", in Buenos Aires time. */
+export function formatWaitDeadline(value: string, now: Date = new Date()): string {
+  const deadline = new Date(value);
+  const time = timeFormatter.format(deadline);
+  const day = dayFormatter.format(deadline);
+  if (day === dayFormatter.format(now)) return `hoy a las ${time}`;
+  if (day === dayFormatter.format(new Date(now.getTime() + 24 * 60 * 60 * 1000))) return `mañana a las ${time}`;
+  return `el ${weekdayFormatter.format(deadline)} a las ${time}`;
 }
